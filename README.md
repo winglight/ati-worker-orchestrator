@@ -47,8 +47,10 @@ algo-trader-intelligence/
 ```
 
 Cloud uses the sibling repository through its tracked `packages/` symlink for
-local tooling and a Docker named build context for images. Orchestrator source
-must not be copied into the Cloud repository. Consumers pin a released commit
+local tooling. The local Compose stack builds only a dependency image from
+`Dockerfile.local`, then mounts this repository read-only at runtime; current
+source is neither copied into the Cloud repository nor baked into that image.
+Release images remain a separate CI concern. Consumers pin a released commit
 and validate the `/v1` contract before updating that pin.
 
 ## Development
@@ -63,3 +65,8 @@ No workload source directory is executed by the orchestrator process. Local
 development workers are themselves containers and may mount the upstream
 project read-only into their runtime container; changing mounted source does
 not require rebuilding the dependency image.
+
+The orchestrator service itself follows the same local rule: its Python source
+is read-only mounted into the service container. Rebuild `Dockerfile.local`
+only when the Python base image or dependency set changes, never for an
+ordinary source edit.
