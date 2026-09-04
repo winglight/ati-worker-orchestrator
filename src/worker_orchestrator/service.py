@@ -1,0 +1,657 @@
+from __future__ import annotations
+
+import asyncio
+import re
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+from .contracts import (
+    ImageTemplateWrite,
+    Location,
+    Task,
+    TaskCompletion,
+    TaskSpec,
+    TaskStart,
+    TaskState,
+    VastContainerCreate,
+    VastOfferSearch,
+    Worker,
+    WorkerHeartbeat,
+    WorkerRegistration,
+    WorkerState,
+)
+from .provider import VastAiProvider
+from .store import SqliteStore
+
+
+class OrchestratorNotFound(RuntimeError):
+    pass
+
+
+class OrchestratorConflict(RuntimeError):
+    pass
+
+
+_DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+DEFAULT_IMAGES = (
+    {
+        "imageTemplateId": "image-python-cpu",
+        "name": "ATI Python CPU",
+        "image": "ati/ml-python-cpu@sha256:" + "1" * 64,
+        "digest": "sha256:" + "1" * 64,
+        "entrypoint": ["python", "-m", "ati_ml_runner"],
+        "defaultCapabilities": ["cpu", "python"],
+    },
+    {
+        "imageTemplateId": "image-pytorch-cuda",
+        "name": "ATI PyTorch CUDA",
+        "image": "ati/ml-pytorch-cuda@sha256:" + "2" * 64,
+        "digest": "sha256:" + "2" * 64,
+        "entrypoint": ["python", "-m", "ati_ml_runner"],
+        "defaultCapabilities": ["gpu", "cuda", "checkpoint", "python"],
+    },
+    {
+        "imageTemplateId": "image-ati-core",
+        "name": "ATI Core Runtime",
+        "image": "ati/core-runtime@sha256:" + "3" * 64,
+        "digest": "sha256:" + "3" * 64,
+        "entrypoint": ["python", "-m", "ati_ml_runner"],
+        "defaultCapabilities": ["ati-core"],
+    },
+)
+
+
+class OrchestratorService:
+    def __init__(self, store: SqliteStore, vast: VastAiProvider) -> None:
+        self.store = store
+        self.vast = vast
+        self._schedule_lock = asyncio.Lock()
+
+    @staticmethod
+    def _now() -> datetime:
+        return datetime.now(UTC)
+
+    @staticmethod
+    def _id(prefix: str) -> str:
+        return f"{prefix}_{uuid4().hex}"
+
+    def _event(
+        self, upstream: str, event_type: str, subject_id: str, payload: dict[str, Any]
+    ) -> None:
+        self.store.append_event(upstream, event_type, subject_id, payload, self._now().isoformat())
+
+    def seed_default_images(self) -> None:
+        now = self._now().isoformat()
+        for image in DEFAULT_IMAGES:
+            image_id = str(image["imageTemplateId"])
+            current = self.store.get("image", image_id)
+            # Built-in image ids are a system contract. Older databases may
+            # contain records created before the command-prefix allowlist was
+            # mandatory; repair those records on startup instead of leaving a
+            # VERIFIED image that cannot safely execute any task.
+            if current is not None and all(
+                current.get(key) == image.get(key)
+                for key in ("image", "digest", "entrypoint", "defaultCapabilities")
+            ):
+                continue
+            self.store.put(
+                "image",
+                image_id,
+                {
+                    **image,
+                    "state": "VERIFIED",
+                    "verifiedAt": (current or {}).get("verifiedAt") or now,
+                    "updatedAt": now,
+                },
+                now,
+            )
+
+    async def create_task(self, spec: TaskSpec, idempotency_key: str) -> tuple[Task, bool]:
+        existing_id = self.store.task_for_key(spec.upstream_service, idempotency_key)
+        if existing_id:
+            existing = self.get_task(existing_id)
+            return existing, False
+        image = self.store.get("image", spec.image_template_id)
+        if image is None:
+            raise OrchestratorConflict("image_template_not_found")
+        if image.get("state") != "VERIFIED" or not _DIGEST_PATTERN.fullmatch(
+            str(image.get("digest") or "")
+        ):
+            raise OrchestratorConflict("image_template_not_verified")
+        entrypoint = list(image.get("entrypoint") or ())
+        if not entrypoint or spec.command[: len(entrypoint)] != entrypoint:
+            raise OrchestratorConflict("task_command_not_allowed_by_image")
+        now = self._now()
+        task = Task(
+            taskId=self._id("task"),
+            spec=spec,
+            state=TaskState.QUEUED,
+            attempt=0,
+            createdAt=now,
+            updatedAt=now,
+        )
+        self.store.put(
+            "task", task.task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
+        )
+        self.store.bind_task_key(spec.upstream_service, idempotency_key, task.task_id)
+        self._event(spec.upstream_service, "task.created", task.task_id, {"state": task.state})
+        return await self.schedule(task.task_id), True
+
+    def get_task(self, task_id: str) -> Task:
+        payload = self.store.get("task", task_id)
+        if payload is None:
+            raise OrchestratorNotFound("task_not_found")
+        return Task.model_validate(payload)
+
+    def list_tasks(
+        self,
+        upstream_service: str | None = None,
+        *,
+        worker_id: str | None = None,
+        states: set[TaskState] | None = None,
+    ) -> list[Task]:
+        tasks = [Task.model_validate(item) for item in self.store.list("task")]
+        return [
+            task
+            for task in tasks
+            if not upstream_service or task.spec.upstream_service == upstream_service
+            if not worker_id or task.assigned_worker_id == worker_id
+            if not states or task.state in states
+        ]
+
+    def list_workers(self) -> list[Worker]:
+        return [Worker.model_validate(item) for item in self.store.list("worker")]
+
+    async def register_worker(self, payload: WorkerRegistration) -> Worker:
+        current_payload = self.store.get("worker", payload.worker_id)
+        running = Worker.model_validate(current_payload).running_tasks if current_payload else 0
+        worker = Worker(
+            **payload.model_dump(),
+            state=WorkerState.ACTIVE,
+            runningTasks=running,
+            lastHeartbeatAt=self._now(),
+        )
+        self.store.put(
+            "worker",
+            worker.worker_id,
+            worker.model_dump(mode="json", by_alias=True),
+            worker.last_heartbeat_at.isoformat(),
+        )
+        self._event(
+            "worker",
+            "worker.registered",
+            worker.worker_id,
+            {"location": worker.location, "capabilities": sorted(worker.capabilities)},
+        )
+        await self.schedule()
+        return worker
+
+    async def heartbeat_worker(self, worker_id: str, payload: WorkerHeartbeat) -> Worker:
+        raw = self.store.get("worker", worker_id)
+        if raw is None:
+            raise OrchestratorNotFound("worker_not_found")
+        worker = Worker.model_validate(raw)
+        assigned = {
+            task.task_id
+            for task in self.list_tasks()
+            if task.assigned_worker_id == worker_id
+            and task.state in {TaskState.ASSIGNED, TaskState.RUNNING}
+        }
+        reported = set(payload.running_task_ids)
+        if not reported.issubset(assigned):
+            raise OrchestratorConflict("heartbeat_contains_unassigned_task")
+        worker = worker.model_copy(
+            update={"running_tasks": len(assigned), "last_heartbeat_at": self._now()}
+        )
+        self.store.put(
+            "worker",
+            worker_id,
+            worker.model_dump(mode="json", by_alias=True),
+            worker.last_heartbeat_at.isoformat(),
+        )
+        await self.schedule()
+        return worker
+
+    async def set_worker_state(self, worker_id: str, state: WorkerState) -> Worker:
+        payload = self.store.get("worker", worker_id)
+        if payload is None:
+            raise OrchestratorNotFound("worker_not_found")
+        now = self._now()
+        worker = Worker.model_validate(payload).model_copy(
+            update={
+                "state": state,
+                "last_heartbeat_at": now,
+                **({"running_tasks": 0} if state is WorkerState.REVOKED else {}),
+            }
+        )
+        self.store.put(
+            "worker",
+            worker_id,
+            worker.model_dump(mode="json", by_alias=True),
+            worker.last_heartbeat_at.isoformat(),
+        )
+        self._event("worker", "worker.state", worker_id, {"state": state})
+        if state is WorkerState.REVOKED:
+            for task in self.list_tasks(
+                worker_id=worker_id,
+                states={TaskState.ASSIGNED, TaskState.RUNNING},
+            ):
+                can_retry = task.attempt < task.spec.max_attempts
+                recovered = task.model_copy(
+                    update={
+                        "state": TaskState.QUEUED if can_retry else TaskState.FAILED,
+                        "assigned_worker_id": None,
+                        "lease_id": None,
+                        "error": None
+                        if can_retry
+                        else {"code": "WORKER_REVOKED", "retryable": False},
+                        "updated_at": now,
+                    }
+                )
+                self.store.put(
+                    "task",
+                    recovered.task_id,
+                    recovered.model_dump(mode="json", by_alias=True),
+                    now.isoformat(),
+                )
+                self._event(
+                    task.spec.upstream_service,
+                    "task.requeued" if can_retry else "task.failed",
+                    task.task_id,
+                    {"reason": "WORKER_REVOKED", "previousWorkerId": worker_id},
+                )
+            await self.schedule()
+        elif state is WorkerState.ACTIVE:
+            await self.schedule()
+        return worker
+
+    async def reap_stale_workers(self, stale_after_seconds: int = 90) -> dict[str, int]:
+        now = self._now()
+        stale = 0
+        requeued = 0
+        failed = 0
+        for worker in self.list_workers():
+            age = (now - worker.last_heartbeat_at).total_seconds()
+            if (
+                worker.state not in {WorkerState.ACTIVE, WorkerState.DRAINING}
+                or age <= stale_after_seconds
+            ):
+                continue
+            stale += 1
+            offline = worker.model_copy(update={"state": WorkerState.OFFLINE, "running_tasks": 0})
+            self.store.put(
+                "worker",
+                worker.worker_id,
+                offline.model_dump(mode="json", by_alias=True),
+                now.isoformat(),
+            )
+            self._event("worker", "worker.offline", worker.worker_id, {"heartbeatAgeSeconds": age})
+            for task in self.list_tasks(
+                worker_id=worker.worker_id,
+                states={TaskState.ASSIGNED, TaskState.RUNNING},
+            ):
+                can_retry = task.attempt < task.spec.max_attempts
+                recovered = task.model_copy(
+                    update={
+                        "state": TaskState.QUEUED if can_retry else TaskState.FAILED,
+                        "assigned_worker_id": None,
+                        "lease_id": None,
+                        "error": None
+                        if can_retry
+                        else {"code": "WORKER_HEARTBEAT_EXPIRED", "retryable": False},
+                        "updated_at": now,
+                    }
+                )
+                self.store.put(
+                    "task",
+                    task.task_id,
+                    recovered.model_dump(mode="json", by_alias=True),
+                    now.isoformat(),
+                )
+                self._event(
+                    task.spec.upstream_service,
+                    "task.requeued" if can_retry else "task.failed",
+                    task.task_id,
+                    {"reason": "WORKER_HEARTBEAT_EXPIRED", "previousWorkerId": worker.worker_id},
+                )
+                requeued += int(can_retry)
+                failed += int(not can_retry)
+        if stale:
+            await self.schedule()
+        return {"workersMarkedOffline": stale, "tasksRequeued": requeued, "tasksFailed": failed}
+
+    def _worker_matches(self, worker: Worker, task: Task) -> bool:
+        return (
+            worker.state is WorkerState.ACTIVE
+            and worker.running_tasks < worker.max_parallel_tasks
+            and task.spec.required_capabilities.issubset(worker.capabilities)
+        )
+
+    def _worker_rank(self, worker: Worker, task: Task) -> tuple[int, int, str]:
+        preferred = task.spec.preferred_locations
+        location_rank = (
+            preferred.index(worker.location) if worker.location in preferred else len(preferred)
+        )
+        return location_rank, worker.running_tasks, worker.worker_id
+
+    def dry_run_placement(self, spec: TaskSpec) -> dict[str, Any]:
+        """Resolve placement without creating, leasing, or executing a task."""
+        image = self.store.get("image", spec.image_template_id)
+        if image is None:
+            return {"accepted": False, "reasons": ["IMAGE_TEMPLATE_NOT_FOUND"]}
+        if image.get("state") != "VERIFIED" or not _DIGEST_PATTERN.fullmatch(
+            str(image.get("digest") or "")
+        ):
+            return {"accepted": False, "reasons": ["IMAGE_TEMPLATE_NOT_VERIFIED"]}
+        entrypoint = list(image.get("entrypoint") or ())
+        if not entrypoint or spec.command[: len(entrypoint)] != entrypoint:
+            return {"accepted": False, "reasons": ["COMMAND_NOT_ALLOWED_BY_IMAGE"]}
+        probe = Task(
+            taskId="dry-run",
+            spec=spec,
+            state=TaskState.QUEUED,
+            attempt=0,
+            createdAt=self._now(),
+            updatedAt=self._now(),
+        )
+        candidates = sorted(
+            (worker for worker in self.list_workers() if self._worker_matches(worker, probe)),
+            key=lambda worker: self._worker_rank(worker, probe),
+        )
+        if not candidates:
+            return {
+                "accepted": False,
+                "reasons": ["NO_MATCHING_ACTIVE_WORKER"],
+                "requiredCapabilities": sorted(spec.required_capabilities),
+            }
+        worker = candidates[0]
+        return {
+            "accepted": True,
+            "location": worker.location,
+            "workerId": worker.worker_id,
+            "reasons": [],
+        }
+
+    async def schedule(self, task_id: str | None = None) -> Task | None:
+        async with self._schedule_lock:
+            tasks = [self.get_task(task_id)] if task_id else self.list_tasks()
+            workers = self.list_workers()
+            selected_task: Task | None = None
+            for task in sorted(tasks, key=lambda item: (-item.spec.priority, item.created_at)):
+                if task.state not in {TaskState.QUEUED, TaskState.WAITING_FOR_EXECUTOR}:
+                    continue
+                candidates = sorted(
+                    (worker for worker in workers if self._worker_matches(worker, task)),
+                    key=lambda worker: self._worker_rank(worker, task),
+                )
+                now = self._now()
+                if not candidates:
+                    task = task.model_copy(
+                        update={"state": TaskState.WAITING_FOR_EXECUTOR, "updated_at": now}
+                    )
+                else:
+                    worker = candidates[0]
+                    lease_id = self._id("lease")
+                    task = task.model_copy(
+                        update={
+                            "state": TaskState.ASSIGNED,
+                            "assigned_worker_id": worker.worker_id,
+                            "lease_id": lease_id,
+                            "attempt": task.attempt + 1,
+                            "updated_at": now,
+                        }
+                    )
+                    worker = worker.model_copy(
+                        update={"running_tasks": worker.running_tasks + 1, "last_heartbeat_at": now}
+                    )
+                    self.store.put(
+                        "worker",
+                        worker.worker_id,
+                        worker.model_dump(mode="json", by_alias=True),
+                        now.isoformat(),
+                    )
+                    self.store.put(
+                        "placement",
+                        task.task_id,
+                        {
+                            "taskId": task.task_id,
+                            "workerId": worker.worker_id,
+                            "leaseId": lease_id,
+                            "attempt": task.attempt,
+                            "createdAt": now.isoformat(),
+                        },
+                        now.isoformat(),
+                    )
+                    self._event(
+                        task.spec.upstream_service,
+                        "task.assigned",
+                        task.task_id,
+                        {"workerId": worker.worker_id, "leaseId": lease_id},
+                    )
+                    workers = [
+                        worker if item.worker_id == worker.worker_id else item for item in workers
+                    ]
+                self.store.put(
+                    "task",
+                    task.task_id,
+                    task.model_dump(mode="json", by_alias=True),
+                    now.isoformat(),
+                )
+                selected_task = task
+            return selected_task
+
+    async def complete_task(self, task_id: str, payload: TaskCompletion) -> Task:
+        task = self.get_task(task_id)
+        if task.lease_id != payload.lease_id or task.state not in {
+            TaskState.ASSIGNED,
+            TaskState.RUNNING,
+        }:
+            raise OrchestratorConflict("invalid_or_expired_lease")
+        now = self._now()
+        state = TaskState.SUCCEEDED if payload.succeeded else TaskState.FAILED
+        task = task.model_copy(
+            update={
+                "state": state,
+                "result": {
+                    "outputArtifacts": payload.output_artifacts,
+                    "metrics": payload.metrics,
+                    "actualCredits": payload.actual_credits,
+                }
+                if payload.succeeded
+                else None,
+                "error": payload.error if not payload.succeeded else None,
+                "updated_at": now,
+            }
+        )
+        self.store.put(
+            "task", task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
+        )
+        if task.assigned_worker_id:
+            raw = self.store.get("worker", task.assigned_worker_id)
+            if raw:
+                worker = Worker.model_validate(raw).model_copy(
+                    update={
+                        "running_tasks": max(0, Worker.model_validate(raw).running_tasks - 1),
+                        "last_heartbeat_at": now,
+                    }
+                )
+                self.store.put(
+                    "worker",
+                    worker.worker_id,
+                    worker.model_dump(mode="json", by_alias=True),
+                    now.isoformat(),
+                )
+        self._event(
+            task.spec.upstream_service,
+            "task.completed",
+            task_id,
+            {"state": state, "result": task.result, "error": task.error},
+        )
+        await self.schedule()
+        return task
+
+    async def start_task(self, task_id: str, payload: TaskStart) -> Task:
+        task = self.get_task(task_id)
+        if task.lease_id != payload.lease_id or task.state is not TaskState.ASSIGNED:
+            raise OrchestratorConflict("invalid_or_expired_lease")
+        now = self._now()
+        task = task.model_copy(update={"state": TaskState.RUNNING, "updated_at": now})
+        self.store.put(
+            "task", task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
+        )
+        self._event(
+            task.spec.upstream_service,
+            "task.started",
+            task_id,
+            {"workerId": task.assigned_worker_id, "leaseId": task.lease_id},
+        )
+        return task
+
+    def _release_worker_slot(self, task: Task, now: datetime) -> None:
+        if not task.assigned_worker_id:
+            return
+        raw = self.store.get("worker", task.assigned_worker_id)
+        if not raw:
+            return
+        current = Worker.model_validate(raw)
+        worker = current.model_copy(
+            update={
+                "running_tasks": max(0, current.running_tasks - 1),
+                "last_heartbeat_at": now,
+            }
+        )
+        self.store.put(
+            "worker",
+            worker.worker_id,
+            worker.model_dump(mode="json", by_alias=True),
+            now.isoformat(),
+        )
+
+    async def cancel_task(self, task_id: str) -> Task:
+        task = self.get_task(task_id)
+        if task.state in {TaskState.SUCCEEDED, TaskState.FAILED, TaskState.CANCELLED}:
+            raise OrchestratorConflict("task_is_terminal")
+        now = self._now()
+        task = task.model_copy(update={"state": TaskState.CANCELLED, "updated_at": now})
+        self.store.put(
+            "task", task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
+        )
+        self._release_worker_slot(task, now)
+        self._event(task.spec.upstream_service, "task.cancelled", task_id, {"state": task.state})
+        await self.schedule()
+        return task
+
+    async def retry_task(self, task_id: str) -> Task:
+        task = self.get_task(task_id)
+        if task.state is not TaskState.FAILED or task.attempt >= task.spec.max_attempts:
+            raise OrchestratorConflict("task_not_retryable")
+        now = self._now()
+        task = task.model_copy(
+            update={
+                "state": TaskState.QUEUED,
+                "assigned_worker_id": None,
+                "lease_id": None,
+                "error": None,
+                "updated_at": now,
+            }
+        )
+        self.store.put(
+            "task", task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
+        )
+        return (await self.schedule(task_id)) or task
+
+    def events(self, after: int, upstream_service: str | None) -> list[dict[str, Any]]:
+        return self.store.events(after, upstream_service)
+
+    def list_images(self) -> list[dict[str, Any]]:
+        return self.store.list("image")
+
+    def save_image(self, image_id: str | None, payload: ImageTemplateWrite) -> dict[str, Any]:
+        now = self._now().isoformat()
+        identity = image_id or self._id("image")
+        item = {
+            "imageTemplateId": identity,
+            **payload.model_dump(mode="json", by_alias=True),
+            "state": "DRAFT",
+            "updatedAt": now,
+        }
+        self.store.put("image", identity, item, now)
+        return item
+
+    def verify_image(self, image_id: str) -> dict[str, Any]:
+        item = self.store.get("image", image_id)
+        if item is None:
+            raise OrchestratorNotFound("image_not_found")
+        if not _DIGEST_PATTERN.fullmatch(str(item.get("digest") or "")):
+            raise OrchestratorConflict("immutable_sha256_digest_required")
+        if "@sha256:" not in str(item.get("image") or ""):
+            raise OrchestratorConflict("digest_pinned_image_reference_required")
+        if not list(item.get("entrypoint") or ()):
+            raise OrchestratorConflict("image_entrypoint_allowlist_required")
+        item = {**item, "state": "VERIFIED", "verifiedAt": self._now().isoformat()}
+        self.store.put("image", image_id, item, item["verifiedAt"])
+        return item
+
+    async def vast_search(self, payload: VastOfferSearch) -> dict[str, Any]:
+        return await self.vast.search_offers(
+            payload.filters, limit=payload.limit, instance_type=payload.instance_type
+        )
+
+    async def vast_create(self, payload: VastContainerCreate) -> dict[str, Any]:
+        image_template = self.store.get("image", payload.image_template_id)
+        if image_template is None:
+            raise OrchestratorNotFound("image_template_not_found")
+        if image_template.get("state") != "VERIFIED" or not _DIGEST_PATTERN.fullmatch(
+            str(image_template.get("digest") or "")
+        ):
+            raise OrchestratorConflict("image_template_not_verified")
+        result = await self.vast.create_instance(
+            payload.offer_id,
+            {
+                "image": image_template["image"],
+                "label": payload.label,
+                "disk": payload.disk_gb,
+                "runtype": "ssh_direct",
+                "target_state": payload.target_state,
+                "env": payload.environment,
+            },
+        )
+        instance_id = int(result["new_contract"])
+        now = self._now().isoformat()
+        record = {
+            "containerId": f"vast-{instance_id}",
+            "provider": "vast-ai",
+            "providerInstanceId": instance_id,
+            "location": Location.CLOUD,
+            "state": payload.target_state.upper(),
+            "label": payload.label,
+            "image": image_template["image"],
+            "imageTemplateId": payload.image_template_id,
+            "imageDigest": image_template["digest"],
+            "createdAt": now,
+        }
+        self.store.put("container", record["containerId"], record, now)
+        return record
+
+    def list_containers(self) -> list[dict[str, Any]]:
+        return self.store.list("container")
+
+    async def vast_manage(self, container_id: str, state: str) -> dict[str, Any]:
+        record = self.store.get("container", container_id)
+        if record is None:
+            raise OrchestratorNotFound("container_not_found")
+        await self.vast.manage_instance(int(record["providerInstanceId"]), state.lower())
+        record = {**record, "state": state.upper(), "updatedAt": self._now().isoformat()}
+        self.store.put("container", container_id, record, record["updatedAt"])
+        return record
+
+    async def vast_destroy(self, container_id: str) -> None:
+        record = self.store.get("container", container_id)
+        if record is None:
+            raise OrchestratorNotFound("container_not_found")
+        await self.vast.destroy_instance(int(record["providerInstanceId"]))
+        record = {**record, "state": "DESTROYED", "destroyedAt": self._now().isoformat()}
+        self.store.put("container", container_id, record, record["destroyedAt"])

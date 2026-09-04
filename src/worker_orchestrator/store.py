@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from threading import RLock
+from typing import Any
+
+
+class SqliteStore:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._lock = RLock()
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as connection:
+            connection.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS entities (
+                  entity_type TEXT NOT NULL,
+                  entity_id TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (entity_type, entity_id)
+                );
+                CREATE TABLE IF NOT EXISTS idempotency (
+                  upstream_service TEXT NOT NULL,
+                  idempotency_key TEXT NOT NULL,
+                  task_id TEXT NOT NULL,
+                  PRIMARY KEY (upstream_service, idempotency_key)
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                  event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  upstream_service TEXT NOT NULL,
+                  event_type TEXT NOT NULL,
+                  subject_id TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  created_at TEXT NOT NULL
+                );
+                """
+            )
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=15)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def put(
+        self, entity_type: str, entity_id: str, payload: dict[str, Any], updated_at: str
+    ) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                "INSERT INTO entities(entity_type, entity_id, payload_json, updated_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(entity_type, entity_id) DO UPDATE SET "
+                "payload_json=excluded.payload_json, updated_at=excluded.updated_at",
+                (entity_type, entity_id, json.dumps(payload, separators=(",", ":")), updated_at),
+            )
+
+    def get(self, entity_type: str, entity_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT payload_json FROM entities WHERE entity_type=? AND entity_id=?",
+                (entity_type, entity_id),
+            ).fetchone()
+        return None if row is None else json.loads(row["payload_json"])
+
+    def list(self, entity_type: str) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT payload_json FROM entities WHERE entity_type=? "
+                "ORDER BY updated_at DESC, entity_id",
+                (entity_type,),
+            ).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
+
+    def task_for_key(self, upstream_service: str, key: str) -> str | None:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT task_id FROM idempotency WHERE upstream_service=? AND idempotency_key=?",
+                (upstream_service, key),
+            ).fetchone()
+        return None if row is None else str(row["task_id"])
+
+    def bind_task_key(self, upstream_service: str, key: str, task_id: str) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                "INSERT INTO idempotency(upstream_service,idempotency_key,task_id) VALUES(?,?,?)",
+                (upstream_service, key, task_id),
+            )
+
+    def append_event(
+        self,
+        upstream_service: str,
+        event_type: str,
+        subject_id: str,
+        payload: dict[str, Any],
+        created_at: str,
+    ) -> int:
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                "INSERT INTO events("
+                "upstream_service,event_type,subject_id,payload_json,created_at) "
+                "VALUES(?,?,?,?,?)",
+                (
+                    upstream_service,
+                    event_type,
+                    subject_id,
+                    json.dumps(payload, separators=(",", ":")),
+                    created_at,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def events(self, after: int, upstream_service: str | None) -> list[dict[str, Any]]:
+        clauses = ["event_id > ?"]
+        params: list[Any] = [after]
+        if upstream_service:
+            clauses.append("upstream_service = ?")
+            params.append(upstream_service)
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY event_id LIMIT 500",
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "eventId": row["event_id"],
+                "upstreamService": row["upstream_service"],
+                "eventType": row["event_type"],
+                "subjectId": row["subject_id"],
+                "payload": json.loads(row["payload_json"]),
+                "createdAt": row["created_at"],
+            }
+            for row in rows
+        ]
