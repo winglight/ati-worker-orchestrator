@@ -68,6 +68,7 @@ class WorkerRegistration(Contract):
     location: Location
     provider: str = Field(default="self-managed", min_length=1, max_length=64)
     capabilities: set[str]
+    image_template_ids: set[str] = Field(alias="imageTemplateIds", min_length=1)
     max_parallel_tasks: int = Field(default=1, alias="maxParallelTasks", ge=1, le=256)
     metadata: dict[str, Any] = Field(default_factory=dict)
 

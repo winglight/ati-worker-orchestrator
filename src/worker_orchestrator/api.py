@@ -128,7 +128,10 @@ async def list_workers(request: Request) -> dict:
 
 @router.post("/workers")
 async def register_worker(payload: WorkerRegistration, request: Request) -> dict:
-    return {"worker": await service(request).register_worker(payload)}
+    try:
+        return {"worker": await service(request).register_worker(payload)}
+    except (OrchestratorNotFound, OrchestratorConflict) as error:
+        raise translate(error) from error
 
 
 @router.post("/workers/{worker_id}:drain")
@@ -231,9 +234,26 @@ async def list_containers(request: Request) -> dict:
 
 
 @router.post("/containers")
-async def create_container(payload: VastContainerCreate, request: Request) -> dict:
+async def create_container(
+    payload: VastContainerCreate,
+    request: Request,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    normalized_key = key(idempotency_key)
     try:
-        return {"container": await service(request).vast_create(payload)}
+        container, created = await service(request).vast_create(payload, normalized_key)
+    except Exception as error:
+        raise translate(error) from error
+    if not created:
+        response.status_code = status.HTTP_200_OK
+    return {"container": container, "created": created}
+
+
+@router.post("/providers/vast-ai/containers:reconcile")
+async def reconcile_vast_containers(request: Request) -> dict:
+    try:
+        return await service(request).reconcile_vast_containers()
     except Exception as error:
         raise translate(error) from error
 

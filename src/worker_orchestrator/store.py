@@ -196,6 +196,35 @@ class SqliteStore:
                 (upstream_service, key, task_id),
             )
 
+    def reserve_entity_once(
+        self,
+        *,
+        namespace: str,
+        idempotency_key: str,
+        entity_type: str,
+        entity_id: str,
+        payload: dict[str, Any],
+        created_at: str,
+    ) -> tuple[str, bool]:
+        """Atomically reserve an external side effect before calling a provider."""
+
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT task_id FROM idempotency "
+                "WHERE upstream_service=? AND idempotency_key=?",
+                (namespace, idempotency_key),
+            ).fetchone()
+            if row is not None:
+                return str(row["task_id"]), False
+            self._upsert_entity(connection, entity_type, entity_id, payload, created_at)
+            connection.execute(
+                "INSERT INTO idempotency(upstream_service,idempotency_key,task_id) "
+                "VALUES(?,?,?)",
+                (namespace, idempotency_key, entity_id),
+            )
+            return entity_id, True
+
     def append_event(
         self,
         upstream_service: str,
