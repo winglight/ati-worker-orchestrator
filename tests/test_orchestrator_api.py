@@ -54,6 +54,7 @@ def test_task_lifecycle_capacity_and_idempotency(tmp_path) -> None:
         ).json()["task"]
         assert first["state"] == "ASSIGNED"
         assert first["assignedWorkerId"] == "local-1"
+        assert first["leaseExpiresAt"] is not None
 
         replay = client.post(
             "/v1/tasks",
@@ -300,3 +301,79 @@ def test_revoke_invalidates_active_lease_and_requeues_to_another_worker(tmp_path
     assert reassigned["assignedWorkerId"] == "local-b"
     assert reassigned["leaseId"] != assigned["leaseId"]
     assert late.status_code == 409
+
+
+def test_heartbeat_renews_only_reported_container_tasks(tmp_path) -> None:
+    app = create_app(database_path=str(tmp_path / "state.db"), lease_seconds=30)
+    now = datetime(2026, 9, 4, 4, 0, tzinfo=UTC)
+    app.state.orchestrator._now = lambda: now
+    with TestClient(app) as client:
+        client.post("/v1/workers", json=worker("local-1", capacity=2))
+        running = client.post(
+            "/v1/tasks",
+            json=task("running"),
+            headers={"Idempotency-Key": "running"},
+        ).json()["task"]
+        assigned = client.post(
+            "/v1/tasks",
+            json=task("assigned"),
+            headers={"Idempotency-Key": "assigned"},
+        ).json()["task"]
+        client.post(
+            f"/v1/tasks/{running['taskId']}:start",
+            json={"leaseId": running["leaseId"]},
+        )
+
+        now = now + timedelta(seconds=20)
+        app.state.orchestrator._now = lambda: now
+        heartbeat = client.post(
+            "/v1/workers/local-1:heartbeat",
+            json={"runningTaskIds": [running["taskId"]]},
+        )
+
+        renewed = client.get(f"/v1/tasks/{running['taskId']}").json()["task"]
+        untouched = client.get(f"/v1/tasks/{assigned['taskId']}").json()["task"]
+
+    assert heartbeat.status_code == 200
+    assert datetime.fromisoformat(renewed["leaseExpiresAt"]) == now + timedelta(seconds=30)
+    assert datetime.fromisoformat(untouched["leaseExpiresAt"]) < datetime.fromisoformat(
+        renewed["leaseExpiresAt"]
+    )
+
+
+def test_expired_lease_survives_restart_and_waits_for_worker_reregistration(tmp_path) -> None:
+    database = str(tmp_path / "state.db")
+    now = datetime(2026, 9, 4, 4, 0, tzinfo=UTC)
+    first_app = create_app(database_path=database, lease_seconds=30)
+    first_app.state.orchestrator._now = lambda: now
+    with TestClient(first_app) as client:
+        client.post("/v1/workers", json=worker("local-1"))
+        original = client.post(
+            "/v1/tasks",
+            json=task("restart"),
+            headers={"Idempotency-Key": "restart"},
+        ).json()["task"]
+        client.post(
+            f"/v1/tasks/{original['taskId']}:start",
+            json={"leaseId": original["leaseId"]},
+        )
+
+    restarted_app = create_app(database_path=database, lease_seconds=30)
+    restarted_app.state.orchestrator._now = lambda: now + timedelta(seconds=31)
+    with TestClient(restarted_app) as client:
+        recovered = client.get(f"/v1/tasks/{original['taskId']}").json()["task"]
+        persisted_worker = client.get("/v1/workers").json()["items"][0]
+        late = client.post(
+            f"/v1/tasks/{original['taskId']}:complete",
+            json={"leaseId": original["leaseId"], "succeeded": True},
+        )
+        client.post("/v1/workers", json=worker("local-1"))
+        reassigned = client.get(f"/v1/tasks/{original['taskId']}").json()["task"]
+
+    assert recovered["state"] == "WAITING_FOR_EXECUTOR"
+    assert recovered["leaseId"] is None
+    assert persisted_worker["state"] == "OFFLINE"
+    assert late.status_code == 409
+    assert reassigned["state"] == "ASSIGNED"
+    assert reassigned["leaseId"] != original["leaseId"]
+    assert reassigned["attempt"] == 2

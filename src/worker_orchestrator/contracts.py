@@ -56,6 +56,7 @@ class Task(Contract):
     attempt: int
     assigned_worker_id: str | None = Field(default=None, alias="assignedWorkerId")
     lease_id: str | None = Field(default=None, alias="leaseId")
+    lease_expires_at: datetime | None = Field(default=None, alias="leaseExpiresAt")
     result: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
     created_at: datetime = Field(alias="createdAt")
