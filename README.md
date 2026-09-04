@@ -21,7 +21,9 @@ TaskSpec through `ATI_TASK_SPEC_JSON`, `ATI_INPUT_ARTIFACTS_JSON`, and
 the returned artifact envelope.
 
 Task, placement, worker, idempotency and ordered event state is durable in
-SQLite/WAL. Every assignment receives a persisted `leaseId` and
+SQLite/WAL. Task creation binds its idempotency key and appends its event in one
+transaction; assignment/start/completion/cancellation persist their state and
+ordered event atomically. Every assignment receives a persisted `leaseId` and
 `leaseExpiresAt`. A container agent renews only the task IDs it is actually
 running; expired leases are requeued (within `maxAttempts`) or failed, their
 old completion callback is rejected, and the stale worker is held `OFFLINE`

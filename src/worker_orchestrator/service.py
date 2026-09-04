@@ -117,10 +117,6 @@ class OrchestratorService:
             )
 
     async def create_task(self, spec: TaskSpec, idempotency_key: str) -> tuple[Task, bool]:
-        existing_id = self.store.task_for_key(spec.upstream_service, idempotency_key)
-        if existing_id:
-            existing = self.get_task(existing_id)
-            return existing, False
         image = self.store.get("image", spec.image_template_id)
         if image is None:
             raise OrchestratorConflict("image_template_not_found")
@@ -140,11 +136,15 @@ class OrchestratorService:
             createdAt=now,
             updatedAt=now,
         )
-        self.store.put(
-            "task", task.task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
+        task_id, created = self.store.create_task_once(
+            upstream_service=spec.upstream_service,
+            idempotency_key=idempotency_key,
+            task_id=task.task_id,
+            task_payload=task.model_dump(mode="json", by_alias=True),
+            created_at=now.isoformat(),
         )
-        self.store.bind_task_key(spec.upstream_service, idempotency_key, task.task_id)
-        self._event(spec.upstream_service, "task.created", task.task_id, {"state": task.state})
+        if not created:
+            return self.get_task(task_id), False
         return await self.schedule(task.task_id), True
 
     def get_task(self, task_id: str) -> Task:
@@ -516,40 +516,51 @@ class OrchestratorService:
                     worker = worker.model_copy(
                         update={"running_tasks": worker.running_tasks + 1, "last_heartbeat_at": now}
                     )
-                    self.store.put(
-                        "worker",
-                        worker.worker_id,
-                        worker.model_dump(mode="json", by_alias=True),
-                        now.isoformat(),
-                    )
-                    self.store.put(
-                        "placement",
-                        task.task_id,
-                        {
+                    placement = {
                             "taskId": task.task_id,
                             "workerId": worker.worker_id,
                             "leaseId": lease_id,
                             "leaseExpiresAt": task.lease_expires_at.isoformat(),
                             "attempt": task.attempt,
                             "createdAt": now.isoformat(),
-                        },
-                        now.isoformat(),
-                    )
-                    self._event(
-                        task.spec.upstream_service,
-                        "task.assigned",
-                        task.task_id,
-                        {"workerId": worker.worker_id, "leaseId": lease_id},
+                        }
+                    self.store.put_many_with_event(
+                        [
+                            (
+                                "worker",
+                                worker.worker_id,
+                                worker.model_dump(mode="json", by_alias=True),
+                                now.isoformat(),
+                            ),
+                            (
+                                "placement",
+                                task.task_id,
+                                placement,
+                                now.isoformat(),
+                            ),
+                            (
+                                "task",
+                                task.task_id,
+                                task.model_dump(mode="json", by_alias=True),
+                                now.isoformat(),
+                            ),
+                        ],
+                        upstream_service=task.spec.upstream_service,
+                        event_type="task.assigned",
+                        subject_id=task.task_id,
+                        event_payload={"workerId": worker.worker_id, "leaseId": lease_id},
+                        created_at=now.isoformat(),
                     )
                     workers = [
                         worker if item.worker_id == worker.worker_id else item for item in workers
                     ]
-                self.store.put(
-                    "task",
-                    task.task_id,
-                    task.model_dump(mode="json", by_alias=True),
-                    now.isoformat(),
-                )
+                if not candidates:
+                    self.store.put(
+                        "task",
+                        task.task_id,
+                        task.model_dump(mode="json", by_alias=True),
+                        now.isoformat(),
+                    )
                 selected_task = task
             return selected_task
 
@@ -579,9 +590,14 @@ class OrchestratorService:
                 "updated_at": now,
             }
         )
-        self.store.put(
-            "task", task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
-        )
+        entities = [
+            (
+                "task",
+                task_id,
+                task.model_dump(mode="json", by_alias=True),
+                now.isoformat(),
+            )
+        ]
         if task.assigned_worker_id:
             raw = self.store.get("worker", task.assigned_worker_id)
             if raw:
@@ -591,17 +607,21 @@ class OrchestratorService:
                         "last_heartbeat_at": now,
                     }
                 )
-                self.store.put(
-                    "worker",
-                    worker.worker_id,
-                    worker.model_dump(mode="json", by_alias=True),
-                    now.isoformat(),
+                entities.append(
+                    (
+                        "worker",
+                        worker.worker_id,
+                        worker.model_dump(mode="json", by_alias=True),
+                        now.isoformat(),
+                    )
                 )
-        self._event(
-            task.spec.upstream_service,
-            "task.completed",
-            task_id,
-            {"state": state, "result": task.result, "error": task.error},
+        self.store.put_many_with_event(
+            entities,
+            upstream_service=task.spec.upstream_service,
+            event_type="task.completed",
+            subject_id=task_id,
+            event_payload={"state": state, "result": task.result, "error": task.error},
+            created_at=now.isoformat(),
         )
         await self.schedule()
         return task
@@ -623,35 +643,38 @@ class OrchestratorService:
                 "updated_at": now,
             }
         )
-        self.store.put(
-            "task", task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
-        )
-        self._event(
-            task.spec.upstream_service,
-            "task.started",
-            task_id,
-            {"workerId": task.assigned_worker_id, "leaseId": task.lease_id},
+        self.store.put_many_with_event(
+            [
+                (
+                    "task",
+                    task_id,
+                    task.model_dump(mode="json", by_alias=True),
+                    now.isoformat(),
+                )
+            ],
+            upstream_service=task.spec.upstream_service,
+            event_type="task.started",
+            subject_id=task_id,
+            event_payload={
+                "workerId": task.assigned_worker_id,
+                "leaseId": task.lease_id,
+            },
+            created_at=now.isoformat(),
         )
         return task
 
-    def _release_worker_slot(self, task: Task, now: datetime) -> None:
+    def _released_worker(self, task: Task, now: datetime) -> Worker | None:
         if not task.assigned_worker_id:
-            return
+            return None
         raw = self.store.get("worker", task.assigned_worker_id)
         if not raw:
-            return
+            return None
         current = Worker.model_validate(raw)
-        worker = current.model_copy(
+        return current.model_copy(
             update={
                 "running_tasks": max(0, current.running_tasks - 1),
                 "last_heartbeat_at": now,
             }
-        )
-        self.store.put(
-            "worker",
-            worker.worker_id,
-            worker.model_dump(mode="json", by_alias=True),
-            now.isoformat(),
         )
 
     async def cancel_task(self, task_id: str) -> Task:
@@ -666,11 +689,32 @@ class OrchestratorService:
                 "updated_at": now,
             }
         )
-        self.store.put(
-            "task", task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
+        entities = [
+            (
+                "task",
+                task_id,
+                task.model_dump(mode="json", by_alias=True),
+                now.isoformat(),
+            )
+        ]
+        worker = self._released_worker(task, now)
+        if worker is not None:
+            entities.append(
+                (
+                    "worker",
+                    worker.worker_id,
+                    worker.model_dump(mode="json", by_alias=True),
+                    now.isoformat(),
+                )
+            )
+        self.store.put_many_with_event(
+            entities,
+            upstream_service=task.spec.upstream_service,
+            event_type="task.cancelled",
+            subject_id=task_id,
+            event_payload={"state": task.state},
+            created_at=now.isoformat(),
         )
-        self._release_worker_slot(task, now)
-        self._event(task.spec.upstream_service, "task.cancelled", task_id, {"state": task.state})
         await self.schedule()
         return task
 
