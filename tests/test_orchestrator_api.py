@@ -10,17 +10,40 @@ from worker_orchestrator.application import create_app
 from worker_orchestrator.contracts import TaskSpec
 
 
+class FakeVastProvider:
+    enabled = True
+
+    def __init__(self) -> None:
+        self.create_calls: list[tuple[int, dict]] = []
+        self.instances: list[dict] = []
+
+    async def create_instance(self, offer_id: int, body: dict) -> dict:
+        self.create_calls.append((offer_id, body))
+        return {"success": True, "new_contract": 707}
+
+    async def list_instances(self) -> list[dict]:
+        return self.instances
+
+    async def manage_instance(self, instance_id: int, state: str) -> dict:
+        return {"success": True, "id": instance_id, "state": state}
+
+    async def destroy_instance(self, instance_id: int) -> dict:
+        return {"success": True, "id": instance_id}
+
+
 def worker(
     worker_id: str,
     *,
     location: str = "LOCAL",
     capabilities: list[str] | None = None,
     capacity: int = 1,
+    image_template_ids: list[str] | None = None,
 ) -> dict:
     return {
         "workerId": worker_id,
         "location": location,
         "capabilities": capabilities or ["cpu", "python"],
+        "imageTemplateIds": image_template_ids or ["image-python-cpu"],
         "maxParallelTasks": capacity,
     }
 
@@ -144,6 +167,55 @@ def test_location_is_topology_and_compute_is_capability(tmp_path) -> None:
         assert locations == {"NETWORK", "CLOUD"}
 
 
+def test_worker_can_only_receive_tasks_for_declared_verified_image(tmp_path) -> None:
+    with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
+        invalid = worker("invalid-image", image_template_ids=["missing-image"])
+        assert client.post("/v1/workers", json=invalid).status_code == 409
+
+        client.post(
+            "/v1/workers",
+            json=worker("core-only", image_template_ids=["image-ati-core"]),
+        )
+        queued = client.post(
+            "/v1/tasks",
+            json=task("python-task"),
+            headers={"Idempotency-Key": "python-task"},
+        ).json()["task"]
+
+    assert queued["state"] == "WAITING_FOR_EXECUTOR"
+    assert queued["assignedWorkerId"] is None
+
+
+def test_legacy_worker_is_migrated_offline_until_container_reregisters(tmp_path) -> None:
+    database = str(tmp_path / "state.db")
+    first = create_app(database_path=database)
+    now = datetime.now(UTC).isoformat()
+    first.state.orchestrator.store.put(
+        "worker",
+        "legacy-core",
+        {
+            "workerId": "legacy-core",
+            "location": "LOCAL",
+            "provider": "self-managed",
+            "capabilities": ["ati-core", "cpu", "python"],
+            "maxParallelTasks": 1,
+            "metadata": {},
+            "state": "ACTIVE",
+            "runningTasks": 0,
+            "lastHeartbeatAt": now,
+        },
+        now,
+    )
+
+    restarted = create_app(database_path=database)
+    with TestClient(restarted) as client:
+        migrated = client.get("/v1/workers").json()["items"][0]
+
+    assert migrated["state"] == "OFFLINE"
+    assert migrated["imageTemplateIds"] == ["image-ati-core"]
+    assert migrated["metadata"]["migrationRequiresReregistration"] is True
+
+
 def test_dry_run_placement_has_no_task_or_lease_side_effect(tmp_path) -> None:
     with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
         client.post("/v1/workers", json=worker("local-1"))
@@ -204,6 +276,98 @@ def test_image_template_lifecycle_and_provider_status(tmp_path) -> None:
         ]
         assert verified["state"] == "VERIFIED"
         assert client.get("/v1/providers/vast-ai/status").json()["configured"] is False
+
+
+def test_vast_create_is_reserved_before_paid_call_and_idempotent(tmp_path) -> None:
+    app = create_app(database_path=str(tmp_path / "state.db"))
+    fake = FakeVastProvider()
+    app.state.orchestrator.vast = fake
+    payload = {
+        "offerId": 42,
+        "imageTemplateId": "image-pytorch-cuda",
+        "label": "gpu-training",
+        "diskGb": 48,
+    }
+    with TestClient(app) as client:
+        missing_key = client.post("/v1/containers", json=payload)
+        first = client.post(
+            "/v1/containers",
+            json=payload,
+            headers={"Idempotency-Key": "rent-gpu-once"},
+        )
+        replay = client.post(
+            "/v1/containers",
+            json=payload,
+            headers={"Idempotency-Key": "rent-gpu-once"},
+        )
+
+    assert missing_key.status_code == 428
+    assert first.status_code == 200
+    assert first.json()["created"] is True
+    assert first.json()["container"]["state"] == "PROVISIONING"
+    assert replay.json()["created"] is False
+    assert replay.json()["container"]["containerId"] == first.json()["container"]["containerId"]
+    assert len(fake.create_calls) == 1
+    assert fake.create_calls[0][1]["label"].startswith(
+        f"ati-orchestrator:{first.json()['container']['containerId']}:"
+    )
+
+
+def test_vast_reconcile_updates_cost_recovers_pending_and_surfaces_orphan(tmp_path) -> None:
+    app = create_app(database_path=str(tmp_path / "state.db"))
+    fake = FakeVastProvider()
+    app.state.orchestrator.vast = fake
+    payload = {
+        "offerId": 42,
+        "imageTemplateId": "image-pytorch-cuda",
+        "label": "gpu-training",
+    }
+    with TestClient(app) as client:
+        created = client.post(
+            "/v1/containers",
+            json=payload,
+            headers={"Idempotency-Key": "rent-gpu"},
+        ).json()["container"]
+        # Simulate a crash after Vast accepted the rental but before the final
+        # provider instance id was durably written. The stable label recovers it.
+        pending = {**created, "providerInstanceId": None}
+        app.state.orchestrator.store.put(
+            "container", created["containerId"], pending, created["createdAt"]
+        )
+        fake.instances = [
+            {
+                "id": 707,
+                "label": created["providerLabel"],
+                "actual_status": "running",
+                "status_msg": None,
+                "image_uuid": created["image"],
+                "dph_total": 0.72,
+                "client_run_time": 1800,
+            },
+            {
+                "id": 808,
+                "label": "ati-orchestrator:container_orphan:forgotten-rental",
+                "actual_status": "running",
+                "status_msg": "healthy",
+                "image_uuid": "registry.example/orphan@sha256:" + "f" * 64,
+                "dph_total": 1.2,
+                "client_run_time": 3600,
+            },
+        ]
+        report = client.post("/v1/providers/vast-ai/containers:reconcile")
+        containers = client.get("/v1/containers").json()["items"]
+
+    assert report.status_code == 200
+    assert report.json()["trackedUpdated"] == 1
+    assert report.json()["orphansDiscovered"] == 1
+    tracked = next(item for item in containers if item["containerId"] == created["containerId"])
+    assert tracked["state"] == "RUNNING"
+    assert tracked["observedHourlyRateUsd"] == "0.72"
+    assert tracked["observedRuntimeSeconds"] == 1800
+    assert tracked["estimatedProviderCostUsd"] == "0.360000"
+    orphan = next(item for item in containers if item["containerId"] == "container_orphan")
+    assert orphan["state"] == "ORPHANED"
+    assert orphan["providerInstanceId"] == 808
 
 
 def test_task_rejects_unknown_or_unverified_image(tmp_path) -> None:

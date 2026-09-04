@@ -47,6 +47,38 @@ class VastAiProvider:
         response.raise_for_status()
         return response.json()
 
+    async def list_instances(self) -> list[dict[str, Any]]:
+        """Return all provider instances for reconciliation."""
+
+        endpoint = self.base_url.removesuffix("/v0") + "/v1/instances/"
+        instances: list[dict[str, Any]] = []
+        after_token: str | None = None
+        for _ in range(100):
+            params: dict[str, Any] = {
+                "limit": 25,
+                "select_cols": (
+                    '["id","label","actual_status","intended_status",'
+                    '"status_msg","image_uuid","dph_total","client_run_time"]'
+                ),
+            }
+            if after_token:
+                params["after_token"] = after_token
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.get(
+                    endpoint,
+                    headers=self._headers(),
+                    params=params,
+                )
+            response.raise_for_status()
+            payload = response.json()
+            instances.extend(payload.get("instances") or ())
+            after_token = payload.get("next_token")
+            if not after_token:
+                break
+        else:
+            raise RuntimeError("vast_ai_instance_pagination_limit_exceeded")
+        return instances
+
     async def manage_instance(self, instance_id: int, state: str) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.put(

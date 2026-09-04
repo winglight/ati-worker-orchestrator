@@ -43,11 +43,12 @@ algo-trader-intelligence/
   ati-worker-orchestrator/
   ati-shared-sdk/
   cloud/
-    packages/ati-worker-orchestrator -> ../../ati-worker-orchestrator
+    packages/ati-worker-orchestrator  # pinned Git submodule checkout
 ```
 
-Cloud uses the sibling repository through its tracked `packages/` symlink for
-local tooling. The local Compose stack builds only a dependency image from
+Cloud pins this repository as a real Git submodule at
+`packages/ati-worker-orchestrator`; it is not a symlink or a copied directory.
+The local Compose stack builds only a dependency image from
 `Dockerfile.local`, then mounts this repository read-only at runtime; current
 source is neither copied into the Cloud repository nor baked into that image.
 Release images remain a separate CI concern. Consumers pin a released commit
@@ -66,7 +67,19 @@ development workers are themselves containers and may mount the upstream
 project read-only into their runtime container; changing mounted source does
 not require rebuilding the dependency image.
 
+Every worker must register a non-empty `imageTemplateIds` set. Placement
+requires both the task's exact verified image template and its capability tags
+to match, so sharing a generic tag such as `python` cannot route a task to a
+different runtime container.
+
 The orchestrator service itself follows the same local rule: its Python source
 is read-only mounted into the service container. Rebuild `Dockerfile.local`
 only when the Python base image or dependency set changes, never for an
 ordinary source edit.
+
+Vast container creation requires an `Idempotency-Key`. The reservation and its
+stable provider ownership label are persisted before the paid provider call.
+`POST /v1/providers/vast-ai/containers:reconcile` converges provider state,
+records observed hourly rate/runtime and an explicitly estimated cost, recovers
+an acknowledged create whose local final write failed, and surfaces owned but
+untracked rentals as `ORPHANED`. It never destroys an orphan automatically.

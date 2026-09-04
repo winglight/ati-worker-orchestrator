@@ -28,6 +28,15 @@ class WorkerAgent:
                 if item.strip()
             }
         )
+        self.image_template_ids = sorted(
+            {
+                item.strip()
+                for item in os.environ.get("WORKER_IMAGE_TEMPLATE_IDS", "").split(",")
+                if item.strip()
+            }
+        )
+        if not self.image_template_ids:
+            raise RuntimeError("worker_image_template_ids_required")
         self.max_parallel = int(os.environ.get("WORKER_MAX_PARALLEL_TASKS", "1"))
         self.poll_seconds = float(os.environ.get("WORKER_POLL_SECONDS", "2"))
         self.running: set[str] = set()
@@ -138,6 +147,7 @@ class WorkerAgent:
                 "location": self.location,
                 "provider": os.environ.get("WORKER_PROVIDER", "self-managed"),
                 "capabilities": self.capabilities,
+                "imageTemplateIds": self.image_template_ids,
                 "maxParallelTasks": self.max_parallel,
                 "metadata": {"hostname": socket.gethostname(), "agentVersion": "0.1.0"},
             },

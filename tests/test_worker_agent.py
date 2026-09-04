@@ -56,6 +56,18 @@ def test_worker_refuses_undeclared_host_runtime(monkeypatch: pytest.MonkeyPatch)
     WorkerAgent._require_isolated_runtime()
 
 
+def test_worker_registration_requires_declared_image_templates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WORKER_IMAGE_TEMPLATE_IDS", raising=False)
+    with pytest.raises(RuntimeError, match="worker_image_template_ids_required"):
+        WorkerAgent()
+
+    monkeypatch.setenv("WORKER_IMAGE_TEMPLATE_IDS", "image-python-cpu,image-ati-core")
+    agent = WorkerAgent()
+    assert agent.image_template_ids == ["image-ati-core", "image-python-cpu"]
+
+
 def test_worker_result_must_match_output_contract() -> None:
     valid = {
         "outputArtifacts": [

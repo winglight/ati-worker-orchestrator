@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import uuid4
 
@@ -34,6 +35,8 @@ class OrchestratorConflict(RuntimeError):
 
 
 _DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+_VAST_OWNERSHIP_PREFIX = "ati-orchestrator:"
+_VAST_IDEMPOTENCY_NAMESPACE = "provider-container:vast-ai"
 
 
 DEFAULT_IMAGES = (
@@ -116,6 +119,34 @@ class OrchestratorService:
                 now,
             )
 
+    def migrate_worker_image_bindings(self) -> None:
+        """Keep pre-contract workers visible but offline until they re-register."""
+
+        now = self._now().isoformat()
+        for worker in self.store.list("worker"):
+            if worker.get("imageTemplateIds"):
+                continue
+            capabilities = set(worker.get("capabilities") or ())
+            image_template_id = (
+                "image-ati-core"
+                if "ati-core" in capabilities
+                else "image-pytorch-cuda"
+                if {"gpu", "cuda"} & capabilities
+                else "image-python-cpu"
+            )
+            metadata = {
+                **dict(worker.get("metadata") or {}),
+                "migrationRequiresReregistration": True,
+            }
+            migrated = {
+                **worker,
+                "imageTemplateIds": [image_template_id],
+                "state": WorkerState.OFFLINE,
+                "runningTasks": 0,
+                "metadata": metadata,
+            }
+            self.store.put("worker", str(worker["workerId"]), migrated, now)
+
     async def create_task(self, spec: TaskSpec, idempotency_key: str) -> tuple[Task, bool]:
         image = self.store.get("image", spec.image_template_id)
         if image is None:
@@ -173,6 +204,15 @@ class OrchestratorService:
         return [Worker.model_validate(item) for item in self.store.list("worker")]
 
     async def register_worker(self, payload: WorkerRegistration) -> Worker:
+        invalid_images = sorted(
+            image_id
+            for image_id in payload.image_template_ids
+            if (self.store.get("image", image_id) or {}).get("state") != "VERIFIED"
+        )
+        if invalid_images:
+            raise OrchestratorConflict(
+                "worker_image_templates_not_verified:" + ",".join(invalid_images)
+            )
         running = len(
             self.list_tasks(
                 worker_id=payload.worker_id,
@@ -434,6 +474,7 @@ class OrchestratorService:
         return (
             worker.state is WorkerState.ACTIVE
             and worker.running_tasks < worker.max_parallel_tasks
+            and task.spec.image_template_id in worker.image_template_ids
             and task.spec.required_capabilities.issubset(worker.capabilities)
         )
 
@@ -775,7 +816,9 @@ class OrchestratorService:
             payload.filters, limit=payload.limit, instance_type=payload.instance_type
         )
 
-    async def vast_create(self, payload: VastContainerCreate) -> dict[str, Any]:
+    async def vast_create(
+        self, payload: VastContainerCreate, idempotency_key: str
+    ) -> tuple[dict[str, Any], bool]:
         image_template = self.store.get("image", payload.image_template_id)
         if image_template is None:
             raise OrchestratorNotFound("image_template_not_found")
@@ -783,11 +826,45 @@ class OrchestratorService:
             str(image_template.get("digest") or "")
         ):
             raise OrchestratorConflict("image_template_not_verified")
+        now = self._now().isoformat()
+        container_id = self._id("container")
+        provider_label = f"{_VAST_OWNERSHIP_PREFIX}{container_id}:{payload.label}"[:1024]
+        pending = {
+            "containerId": container_id,
+            "provider": "vast-ai",
+            "providerInstanceId": None,
+            "location": Location.CLOUD,
+            "state": "PROVISIONING",
+            "desiredState": payload.target_state.upper(),
+            "label": payload.label,
+            "providerLabel": provider_label,
+            "image": image_template["image"],
+            "imageTemplateId": payload.image_template_id,
+            "imageDigest": image_template["digest"],
+            "createdAt": now,
+            "lastReconciledAt": None,
+        }
+        reserved_id, created = self.store.reserve_entity_once(
+            namespace=_VAST_IDEMPOTENCY_NAMESPACE,
+            idempotency_key=idempotency_key,
+            entity_type="container",
+            entity_id=container_id,
+            payload=pending,
+            created_at=now,
+        )
+        if not created:
+            existing = self.store.get("container", reserved_id)
+            if existing is None:
+                raise OrchestratorConflict("container_create_reservation_corrupt")
+            if existing.get("providerInstanceId") is None:
+                raise OrchestratorConflict("container_create_pending_reconciliation")
+            return existing, False
+
         result = await self.vast.create_instance(
             payload.offer_id,
             {
                 "image": image_template["image"],
-                "label": payload.label,
+                "label": provider_label,
                 "disk": payload.disk_gb,
                 "runtype": "ssh_direct",
                 "target_state": payload.target_state,
@@ -795,31 +872,178 @@ class OrchestratorService:
             },
         )
         instance_id = int(result["new_contract"])
-        now = self._now().isoformat()
         record = {
-            "containerId": f"vast-{instance_id}",
-            "provider": "vast-ai",
+            **pending,
             "providerInstanceId": instance_id,
-            "location": Location.CLOUD,
-            "state": payload.target_state.upper(),
-            "label": payload.label,
-            "image": image_template["image"],
-            "imageTemplateId": payload.image_template_id,
-            "imageDigest": image_template["digest"],
-            "createdAt": now,
+            "providerCreateResponseReceivedAt": self._now().isoformat(),
         }
         self.store.put("container", record["containerId"], record, now)
-        return record
+        self._event(
+            "provider",
+            "container.created",
+            record["containerId"],
+            {"provider": "vast-ai", "providerInstanceId": instance_id},
+        )
+        return record, True
 
     def list_containers(self) -> list[dict[str, Any]]:
         return self.store.list("container")
+
+    @staticmethod
+    def _provider_cost(instance: dict[str, Any]) -> dict[str, str | int | None]:
+        try:
+            hourly_rate = Decimal(str(instance.get("dph_total")))
+            runtime_seconds = max(0, int(float(instance.get("client_run_time") or 0)))
+            estimated_cost = hourly_rate * Decimal(runtime_seconds) / Decimal(3600)
+            return {
+                "observedHourlyRateUsd": format(hourly_rate, "f"),
+                "observedRuntimeSeconds": runtime_seconds,
+                "estimatedProviderCostUsd": format(
+                    estimated_cost.quantize(Decimal("0.000001")), "f"
+                ),
+            }
+        except (InvalidOperation, TypeError, ValueError):
+            return {
+                "observedHourlyRateUsd": None,
+                "observedRuntimeSeconds": None,
+                "estimatedProviderCostUsd": None,
+            }
+
+    @staticmethod
+    def _provider_state(actual_status: Any) -> str:
+        return {
+            "running": "RUNNING",
+            "stopped": "STOPPED",
+            "frozen": "FROZEN",
+            "exited": "FAILED",
+            "unknown": "UNAVAILABLE",
+            "offline": "UNAVAILABLE",
+            "rebooting": "PROVISIONING",
+            "loading": "PROVISIONING",
+        }.get(str(actual_status or "").lower(), "PROVISIONING")
+
+    def _reconciled_container(
+        self, record: dict[str, Any], instance: dict[str, Any], now: str
+    ) -> dict[str, Any]:
+        return {
+            **record,
+            "providerInstanceId": int(instance["id"]),
+            "state": self._provider_state(instance.get("actual_status")),
+            "providerStatus": instance.get("actual_status"),
+            "providerStatusMessage": instance.get("status_msg"),
+            **self._provider_cost(instance),
+            "lastReconciledAt": now,
+        }
+
+    async def reconcile_vast_containers(self) -> dict[str, Any]:
+        """Converge durable records with Vast and surface orphan rentals."""
+
+        if not self.vast.enabled:
+            raise OrchestratorConflict("vast_ai_not_configured")
+        now = self._now().isoformat()
+        provider_instances = await self.vast.list_instances()
+        owned = [
+            item
+            for item in provider_instances
+            if str(item.get("label") or "").startswith(_VAST_OWNERSHIP_PREFIX)
+        ]
+        by_id = {int(item["id"]): item for item in owned}
+        by_label = {str(item.get("label")): item for item in owned}
+        tracked = [
+            item
+            for item in self.list_containers()
+            if item.get("provider") == "vast-ai" and item.get("state") != "DESTROYED"
+        ]
+        matched_ids: set[int] = set()
+        updated = missing = discovered = 0
+        for record in tracked:
+            provider_id = record.get("providerInstanceId")
+            instance = by_id.get(int(provider_id)) if provider_id is not None else None
+            if instance is None:
+                instance = by_label.get(str(record.get("providerLabel") or ""))
+            if instance is None:
+                reconciled = {
+                    **record,
+                    "state": "MISSING",
+                    "providerStatus": "not_found",
+                    "lastReconciledAt": now,
+                }
+                missing += 1
+            else:
+                matched_ids.add(int(instance["id"]))
+                reconciled = self._reconciled_container(record, instance, now)
+                if record.get("state") == "ORPHANED":
+                    reconciled["state"] = "ORPHANED"
+                updated += 1
+            self.store.put("container", record["containerId"], reconciled, now)
+            self._event(
+                "provider",
+                "container.reconciled",
+                record["containerId"],
+                {
+                    "state": reconciled["state"],
+                    "providerStatus": reconciled["providerStatus"],
+                },
+            )
+
+        for instance in owned:
+            provider_id = int(instance["id"])
+            if provider_id in matched_ids:
+                continue
+            provider_label = str(instance.get("label") or "")
+            embedded_id = provider_label[len(_VAST_OWNERSHIP_PREFIX) :].split(":", 1)[0]
+            container_id = (
+                embedded_id if embedded_id.startswith("container_") else self._id("container")
+            )
+            existing = self.store.get("container", container_id)
+            if existing is not None and existing.get("state") == "DESTROYED":
+                continue
+            orphan = self._reconciled_container(
+                {
+                    "containerId": container_id,
+                    "provider": "vast-ai",
+                    "providerInstanceId": provider_id,
+                    "location": Location.CLOUD,
+                    "state": "ORPHANED",
+                    "desiredState": None,
+                    "label": provider_label.split(":", 2)[-1],
+                    "providerLabel": provider_label,
+                    "image": instance.get("image_uuid"),
+                    "imageTemplateId": None,
+                    "imageDigest": None,
+                    "createdAt": now,
+                },
+                instance,
+                now,
+            )
+            orphan["state"] = "ORPHANED"
+            self.store.put("container", container_id, orphan, now)
+            self._event(
+                "provider",
+                "container.orphaned",
+                container_id,
+                {"provider": "vast-ai", "providerInstanceId": provider_id},
+            )
+            discovered += 1
+        return {
+            "provider": "vast-ai",
+            "trackedUpdated": updated,
+            "trackedMissing": missing,
+            "orphansDiscovered": discovered,
+            "reconciledAt": now,
+        }
 
     async def vast_manage(self, container_id: str, state: str) -> dict[str, Any]:
         record = self.store.get("container", container_id)
         if record is None:
             raise OrchestratorNotFound("container_not_found")
         await self.vast.manage_instance(int(record["providerInstanceId"]), state.lower())
-        record = {**record, "state": state.upper(), "updatedAt": self._now().isoformat()}
+        record = {
+            **record,
+            "desiredState": state.upper(),
+            "state": "PROVISIONING",
+            "updatedAt": self._now().isoformat(),
+        }
         self.store.put("container", container_id, record, record["updatedAt"])
         return record
 
