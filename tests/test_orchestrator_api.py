@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 
 from worker_orchestrator.application import create_app
+from worker_orchestrator.contracts import TaskSpec
 
 
 def worker(
@@ -95,6 +98,28 @@ def test_task_lifecycle_capacity_and_idempotency(tmp_path) -> None:
         scheduled_second = client.get(f"/v1/tasks/{second['taskId']}").json()["task"]
         assert scheduled_second["state"] == "ASSIGNED"
         assert scheduled_second["assignedWorkerId"] == "local-1"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_idempotent_creation_has_one_task_and_one_creation_event(
+    tmp_path,
+) -> None:
+    app = create_app(database_path=str(tmp_path / "state.db"))
+    spec = TaskSpec.model_validate(task("same-upstream-job"))
+
+    results = await asyncio.gather(
+        *(app.state.orchestrator.create_task(spec, "same-key") for _ in range(8))
+    )
+
+    assert sum(int(created) for _, created in results) == 1
+    assert len({item.task_id for item, _ in results}) == 1
+    assert len(app.state.orchestrator.list_tasks()) == 1
+    created_events = [
+        item
+        for item in app.state.orchestrator.events(0, "ml-research")
+        if item["eventType"] == "task.created"
+    ]
+    assert len(created_events) == 1
 
 
 def test_location_is_topology_and_compute_is_capability(tmp_path) -> None:

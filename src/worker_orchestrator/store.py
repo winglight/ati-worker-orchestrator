@@ -56,6 +56,114 @@ class SqliteStore:
                 (entity_type, entity_id, json.dumps(payload, separators=(",", ":")), updated_at),
             )
 
+    @staticmethod
+    def _upsert_entity(
+        connection: sqlite3.Connection,
+        entity_type: str,
+        entity_id: str,
+        payload: dict[str, Any],
+        updated_at: str,
+    ) -> None:
+        connection.execute(
+            "INSERT INTO entities(entity_type, entity_id, payload_json, updated_at) "
+            "VALUES(?,?,?,?) ON CONFLICT(entity_type, entity_id) DO UPDATE SET "
+            "payload_json=excluded.payload_json, updated_at=excluded.updated_at",
+            (
+                entity_type,
+                entity_id,
+                json.dumps(payload, separators=(",", ":")),
+                updated_at,
+            ),
+        )
+
+    @staticmethod
+    def _insert_event(
+        connection: sqlite3.Connection,
+        upstream_service: str,
+        event_type: str,
+        subject_id: str,
+        payload: dict[str, Any],
+        created_at: str,
+    ) -> int:
+        cursor = connection.execute(
+            "INSERT INTO events("
+            "upstream_service,event_type,subject_id,payload_json,created_at) "
+            "VALUES(?,?,?,?,?)",
+            (
+                upstream_service,
+                event_type,
+                subject_id,
+                json.dumps(payload, separators=(",", ":")),
+                created_at,
+            ),
+        )
+        return int(cursor.lastrowid)
+
+    def put_many_with_event(
+        self,
+        entities: list[tuple[str, str, dict[str, Any], str]],
+        *,
+        upstream_service: str,
+        event_type: str,
+        subject_id: str,
+        event_payload: dict[str, Any],
+        created_at: str,
+    ) -> int:
+        """Atomically persist state and the ordered event consumed by upstreams."""
+
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for entity_type, entity_id, payload, updated_at in entities:
+                self._upsert_entity(
+                    connection, entity_type, entity_id, payload, updated_at
+                )
+            return self._insert_event(
+                connection,
+                upstream_service,
+                event_type,
+                subject_id,
+                event_payload,
+                created_at,
+            )
+
+    def create_task_once(
+        self,
+        *,
+        upstream_service: str,
+        idempotency_key: str,
+        task_id: str,
+        task_payload: dict[str, Any],
+        created_at: str,
+    ) -> tuple[str, bool]:
+        """Create task, idempotency binding, and creation event in one transaction."""
+
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT task_id FROM idempotency "
+                "WHERE upstream_service=? AND idempotency_key=?",
+                (upstream_service, idempotency_key),
+            ).fetchone()
+            if row is not None:
+                return str(row["task_id"]), False
+            self._upsert_entity(
+                connection, "task", task_id, task_payload, created_at
+            )
+            connection.execute(
+                "INSERT INTO idempotency(upstream_service,idempotency_key,task_id) "
+                "VALUES(?,?,?)",
+                (upstream_service, idempotency_key, task_id),
+            )
+            self._insert_event(
+                connection,
+                upstream_service,
+                "task.created",
+                task_id,
+                {"state": "QUEUED"},
+                created_at,
+            )
+            return task_id, True
+
     def get(self, entity_type: str, entity_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as connection:
             row = connection.execute(
@@ -97,19 +205,14 @@ class SqliteStore:
         created_at: str,
     ) -> int:
         with self._lock, self._connect() as connection:
-            cursor = connection.execute(
-                "INSERT INTO events("
-                "upstream_service,event_type,subject_id,payload_json,created_at) "
-                "VALUES(?,?,?,?,?)",
-                (
-                    upstream_service,
-                    event_type,
-                    subject_id,
-                    json.dumps(payload, separators=(",", ":")),
-                    created_at,
-                ),
+            return self._insert_event(
+                connection,
+                upstream_service,
+                event_type,
+                subject_id,
+                payload,
+                created_at,
             )
-            return int(cursor.lastrowid)
 
     def events(self, after: int, upstream_service: str | None) -> list[dict[str, Any]]:
         clauses = ["event_id > ?"]
