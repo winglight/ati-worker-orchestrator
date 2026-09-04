@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -65,9 +65,16 @@ DEFAULT_IMAGES = (
 
 
 class OrchestratorService:
-    def __init__(self, store: SqliteStore, vast: VastAiProvider) -> None:
+    def __init__(
+        self,
+        store: SqliteStore,
+        vast: VastAiProvider,
+        *,
+        lease_seconds: int = 90,
+    ) -> None:
         self.store = store
         self.vast = vast
+        self.lease_seconds = max(15, int(lease_seconds))
         self._schedule_lock = asyncio.Lock()
 
     @staticmethod
@@ -166,8 +173,12 @@ class OrchestratorService:
         return [Worker.model_validate(item) for item in self.store.list("worker")]
 
     async def register_worker(self, payload: WorkerRegistration) -> Worker:
-        current_payload = self.store.get("worker", payload.worker_id)
-        running = Worker.model_validate(current_payload).running_tasks if current_payload else 0
+        running = len(
+            self.list_tasks(
+                worker_id=payload.worker_id,
+                states={TaskState.ASSIGNED, TaskState.RUNNING},
+            )
+        )
         worker = Worker(
             **payload.model_dump(),
             state=WorkerState.ACTIVE,
@@ -203,8 +214,23 @@ class OrchestratorService:
         reported = set(payload.running_task_ids)
         if not reported.issubset(assigned):
             raise OrchestratorConflict("heartbeat_contains_unassigned_task")
+        now = self._now()
+        for task_id in reported:
+            task = self.get_task(task_id)
+            renewed = task.model_copy(
+                update={
+                    "lease_expires_at": now + timedelta(seconds=self.lease_seconds),
+                    "updated_at": now,
+                }
+            )
+            self.store.put(
+                "task",
+                task_id,
+                renewed.model_dump(mode="json", by_alias=True),
+                now.isoformat(),
+            )
         worker = worker.model_copy(
-            update={"running_tasks": len(assigned), "last_heartbeat_at": self._now()}
+            update={"running_tasks": len(assigned), "last_heartbeat_at": now}
         )
         self.store.put(
             "worker",
@@ -214,6 +240,85 @@ class OrchestratorService:
         )
         await self.schedule()
         return worker
+
+    async def reap_expired_leases(self) -> dict[str, int]:
+        """Recover tasks whose container agent stopped renewing its durable lease."""
+
+        now = self._now()
+        requeued = 0
+        failed = 0
+        affected_workers: set[str] = set()
+        async with self._schedule_lock:
+            for task in self.list_tasks(
+                states={TaskState.ASSIGNED, TaskState.RUNNING},
+            ):
+                if task.lease_expires_at is None or task.lease_expires_at > now:
+                    continue
+                previous_worker_id = task.assigned_worker_id
+                if previous_worker_id:
+                    affected_workers.add(previous_worker_id)
+                can_retry = task.attempt < task.spec.max_attempts
+                recovered = task.model_copy(
+                    update={
+                        "state": TaskState.QUEUED if can_retry else TaskState.FAILED,
+                        "assigned_worker_id": None,
+                        "lease_id": None,
+                        "lease_expires_at": None,
+                        "error": None
+                        if can_retry
+                        else {"code": "LEASE_EXPIRED", "retryable": False},
+                        "updated_at": now,
+                    }
+                )
+                self.store.put(
+                    "task",
+                    task.task_id,
+                    recovered.model_dump(mode="json", by_alias=True),
+                    now.isoformat(),
+                )
+                self._event(
+                    task.spec.upstream_service,
+                    "task.requeued" if can_retry else "task.failed",
+                    task.task_id,
+                    {
+                        "reason": "LEASE_EXPIRED",
+                        "previousWorkerId": previous_worker_id,
+                        "expiredLeaseId": task.lease_id,
+                    },
+                )
+                requeued += int(can_retry)
+                failed += int(not can_retry)
+            for worker_id in affected_workers:
+                raw = self.store.get("worker", worker_id)
+                if raw is None:
+                    continue
+                current = Worker.model_validate(raw)
+                worker = current.model_copy(
+                    update={
+                        "state": (
+                            WorkerState.OFFLINE
+                            if current.state in {WorkerState.ACTIVE, WorkerState.DRAINING}
+                            else current.state
+                        ),
+                        "running_tasks": 0,
+                    }
+                )
+                self.store.put(
+                    "worker",
+                    worker_id,
+                    worker.model_dump(mode="json", by_alias=True),
+                    now.isoformat(),
+                )
+                if worker.state is WorkerState.OFFLINE:
+                    self._event(
+                        "worker",
+                        "worker.offline",
+                        worker_id,
+                        {"reason": "LEASE_EXPIRED"},
+                    )
+        if requeued:
+            await self.schedule()
+        return {"tasksRequeued": requeued, "tasksFailed": failed}
 
     async def set_worker_state(self, worker_id: str, state: WorkerState) -> Worker:
         payload = self.store.get("worker", worker_id)
@@ -245,6 +350,7 @@ class OrchestratorService:
                         "state": TaskState.QUEUED if can_retry else TaskState.FAILED,
                         "assigned_worker_id": None,
                         "lease_id": None,
+                        "lease_expires_at": None,
                         "error": None
                         if can_retry
                         else {"code": "WORKER_REVOKED", "retryable": False},
@@ -299,6 +405,7 @@ class OrchestratorService:
                         "state": TaskState.QUEUED if can_retry else TaskState.FAILED,
                         "assigned_worker_id": None,
                         "lease_id": None,
+                        "lease_expires_at": None,
                         "error": None
                         if can_retry
                         else {"code": "WORKER_HEARTBEAT_EXPIRED", "retryable": False},
@@ -400,6 +507,8 @@ class OrchestratorService:
                             "state": TaskState.ASSIGNED,
                             "assigned_worker_id": worker.worker_id,
                             "lease_id": lease_id,
+                            "lease_expires_at": now
+                            + timedelta(seconds=self.lease_seconds),
                             "attempt": task.attempt + 1,
                             "updated_at": now,
                         }
@@ -420,6 +529,7 @@ class OrchestratorService:
                             "taskId": task.task_id,
                             "workerId": worker.worker_id,
                             "leaseId": lease_id,
+                            "leaseExpiresAt": task.lease_expires_at.isoformat(),
                             "attempt": task.attempt,
                             "createdAt": now.isoformat(),
                         },
@@ -445,12 +555,14 @@ class OrchestratorService:
 
     async def complete_task(self, task_id: str, payload: TaskCompletion) -> Task:
         task = self.get_task(task_id)
-        if task.lease_id != payload.lease_id or task.state not in {
-            TaskState.ASSIGNED,
-            TaskState.RUNNING,
-        }:
-            raise OrchestratorConflict("invalid_or_expired_lease")
         now = self._now()
+        if (
+            task.lease_id != payload.lease_id
+            or task.state not in {TaskState.ASSIGNED, TaskState.RUNNING}
+            or task.lease_expires_at is None
+            or task.lease_expires_at <= now
+        ):
+            raise OrchestratorConflict("invalid_or_expired_lease")
         state = TaskState.SUCCEEDED if payload.succeeded else TaskState.FAILED
         task = task.model_copy(
             update={
@@ -463,6 +575,7 @@ class OrchestratorService:
                 if payload.succeeded
                 else None,
                 "error": payload.error if not payload.succeeded else None,
+                "lease_expires_at": None,
                 "updated_at": now,
             }
         )
@@ -495,10 +608,21 @@ class OrchestratorService:
 
     async def start_task(self, task_id: str, payload: TaskStart) -> Task:
         task = self.get_task(task_id)
-        if task.lease_id != payload.lease_id or task.state is not TaskState.ASSIGNED:
-            raise OrchestratorConflict("invalid_or_expired_lease")
         now = self._now()
-        task = task.model_copy(update={"state": TaskState.RUNNING, "updated_at": now})
+        if (
+            task.lease_id != payload.lease_id
+            or task.state is not TaskState.ASSIGNED
+            or task.lease_expires_at is None
+            or task.lease_expires_at <= now
+        ):
+            raise OrchestratorConflict("invalid_or_expired_lease")
+        task = task.model_copy(
+            update={
+                "state": TaskState.RUNNING,
+                "lease_expires_at": now + timedelta(seconds=self.lease_seconds),
+                "updated_at": now,
+            }
+        )
         self.store.put(
             "task", task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
         )
@@ -535,7 +659,13 @@ class OrchestratorService:
         if task.state in {TaskState.SUCCEEDED, TaskState.FAILED, TaskState.CANCELLED}:
             raise OrchestratorConflict("task_is_terminal")
         now = self._now()
-        task = task.model_copy(update={"state": TaskState.CANCELLED, "updated_at": now})
+        task = task.model_copy(
+            update={
+                "state": TaskState.CANCELLED,
+                "lease_expires_at": None,
+                "updated_at": now,
+            }
+        )
         self.store.put(
             "task", task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
         )
@@ -554,6 +684,7 @@ class OrchestratorService:
                 "state": TaskState.QUEUED,
                 "assigned_worker_id": None,
                 "lease_id": None,
+                "lease_expires_at": None,
                 "error": None,
                 "updated_at": now,
             }

@@ -20,6 +20,17 @@ TaskSpec through `ATI_TASK_SPEC_JSON`, `ATI_INPUT_ARTIFACTS_JSON`, and
 `ATI_OUTPUT_CONTRACT_JSON`, runs the verified image entrypoint, and validates
 the returned artifact envelope.
 
+Task, placement, worker, idempotency and ordered event state is durable in
+SQLite/WAL. Every assignment receives a persisted `leaseId` and
+`leaseExpiresAt`. A container agent renews only the task IDs it is actually
+running; expired leases are requeued (within `maxAttempts`) or failed, their
+old completion callback is rejected, and the stale worker is held `OFFLINE`
+until it registers again. The same recovery runs once at orchestrator startup,
+so an agent/container restart cannot leave a task permanently `RUNNING`.
+
+`ORCHESTRATOR_LEASE_SECONDS` controls the lease duration (default 90 seconds,
+minimum 15). It should remain comfortably above the worker heartbeat interval.
+
 ## Repository boundary
 
 This is an independent Git repository. In the standard local workspace it is
@@ -45,3 +56,8 @@ python -m pip install -e '.[test]' ruff
 python -m ruff check src tests
 python -m pytest -q
 ```
+
+No workload source directory is executed by the orchestrator process. Local
+development workers are themselves containers and may mount the upstream
+project read-only into their runtime container; changing mounted source does
+not require rebuilding the dependency image.

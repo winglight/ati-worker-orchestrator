@@ -171,6 +171,11 @@ async def reap_stale_workers(
     return await service(request).reap_stale_workers(stale_after_seconds)
 
 
+@router.post("/maintenance/reap-expired-leases")
+async def reap_expired_leases(request: Request) -> dict:
+    return await service(request).reap_expired_leases()
+
+
 @router.get("/placements/{task_id}")
 async def get_placement(task_id: str, request: Request) -> dict:
     item = service(request).store.get("placement", task_id)
