@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+from worker_orchestrator.worker_agent import WorkerAgent
+
+
+def _task() -> dict:
+    return {
+        "taskId": "task-1",
+        "spec": {
+            "taskType": "TRAIN",
+            "inputArtifacts": [{"artifactType": "DATASET", "contentHash": "a" * 64}],
+            "outputContract": {"artifactType": "MODEL_CANDIDATE"},
+        },
+    }
+
+
+def test_execution_environment_contains_immutable_task_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WORKER_ARTIFACT_OUTPUT_ROOT", str(tmp_path / "artifacts"))
+
+    environment = WorkerAgent._execution_environment(_task(), tmp_path / "task")
+
+    assert environment["ATI_TASK_ID"] == "task-1"
+    assert environment["ATI_TASK_TYPE"] == "TRAIN"
+    assert '"artifactType":"DATASET"' in environment["ATI_INPUT_ARTIFACTS_JSON"]
+    assert environment["ATI_ARTIFACT_OUTPUT_DIR"] == str(tmp_path / "artifacts")
+
+
+def test_python_task_uses_worker_interpreter_not_ambient_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WORKER_PYTHON_BIN", raising=False)
+    assert WorkerAgent._resolved_command(["python", "-m", "ati_ml_runner", "train"])[
+        0
+    ] == sys.executable
+    monkeypatch.setenv("WORKER_PYTHON_BIN", "/runtime/python")
+    assert WorkerAgent._resolved_command(["python3", "job.py"])[0] == "/runtime/python"
+    assert WorkerAgent._resolved_command(["bash", "job.sh"])[0] == "bash"
+
+
+def test_worker_refuses_undeclared_host_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("WORKER_RUNTIME_MODE", raising=False)
+    monkeypatch.delenv("DOCKER_CONTAINER", raising=False)
+    monkeypatch.setattr(Path, "exists", lambda self: False)
+    with pytest.raises(RuntimeError, match="worker_container_runtime_required"):
+        WorkerAgent._require_isolated_runtime()
+
+    monkeypatch.setenv("WORKER_RUNTIME_MODE", "container")
+    monkeypatch.setenv("DOCKER_CONTAINER", "true")
+    WorkerAgent._require_isolated_runtime()
+
+
+def test_worker_result_must_match_output_contract() -> None:
+    valid = {
+        "outputArtifacts": [
+            {
+                "artifactType": "MODEL_CANDIDATE",
+                "contentHash": "a" * 64,
+                "storageUri": "file:///artifacts/model.json",
+            }
+        ],
+        "metrics": {"auc": 0.71},
+        "actualCredits": "0.250000",
+    }
+
+    assert WorkerAgent._validated_result(
+        valid, {"artifactType": "MODEL_CANDIDATE"}
+    ) == valid
+
+    invalid = {
+        **valid,
+        "outputArtifacts": [{**valid["outputArtifacts"][0], "artifactType": "SHELL_OUTPUT"}],
+    }
+    with pytest.raises(ValueError, match="type_mismatch"):
+        WorkerAgent._validated_result(invalid, {"artifactType": "MODEL_CANDIDATE"})
+
+
+def test_worker_result_rejects_non_hash_and_missing_artifact() -> None:
+    with pytest.raises(ValueError, match="requires_output_artifact"):
+        WorkerAgent._validated_result(
+            {"outputArtifacts": [], "metrics": {}, "actualCredits": "0.0"},
+            {"artifactType": "MODEL_CANDIDATE"},
+        )
+    with pytest.raises(ValueError, match="contract_invalid"):
+        WorkerAgent._validated_result(
+            {
+                "outputArtifacts": [
+                    {
+                        "artifactType": "MODEL_CANDIDATE",
+                        "contentHash": "not-a-hash",
+                        "storageUri": "file:///artifacts/model.json",
+                    }
+                ],
+                "metrics": {},
+                "actualCredits": "0.0",
+            },
+            {"artifactType": "MODEL_CANDIDATE"},
+        )
