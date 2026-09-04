@@ -1,0 +1,13 @@
+ARG PYTHON_BASE_IMAGE=python:3.11-slim
+FROM ${PYTHON_BASE_IMAGE}
+
+# Local development image: dependencies only. The application and worker-agent
+# sources are mounted read-only by docker-compose.ml-research-local.yml.
+RUN pip install --no-cache-dir \
+    "fastapi>=0.116,<1" \
+    "httpx>=0.27,<1" \
+    "pydantic>=2.11,<3" \
+    "uvicorn>=0.35,<1"
+
+WORKDIR /workspace/ati-worker-orchestrator
+CMD ["python", "-m", "worker_orchestrator.main"]
