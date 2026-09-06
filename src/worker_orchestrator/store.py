@@ -181,6 +181,63 @@ class SqliteStore:
             ).fetchall()
         return [json.loads(row["payload_json"]) for row in rows]
 
+    def list_page(
+        self,
+        entity_type: str,
+        *,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        with self._lock, self._connect() as connection:
+            total = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM entities WHERE entity_type=?",
+                    (entity_type,),
+                ).fetchone()[0]
+            )
+            rows = connection.execute(
+                "SELECT payload_json FROM entities WHERE entity_type=? "
+                "ORDER BY updated_at DESC, entity_id LIMIT ? OFFSET ?",
+                (entity_type, limit, offset),
+            ).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows], total
+
+    def list_task_page(
+        self,
+        *,
+        upstream_service: str | None,
+        worker_id: str | None,
+        states: set[str],
+        limit: int,
+        offset: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        clauses = ["entity_type='task'"]
+        params: list[Any] = []
+        if upstream_service:
+            clauses.append("json_extract(payload_json, '$.spec.upstreamService') = ?")
+            params.append(upstream_service)
+        if worker_id:
+            clauses.append("json_extract(payload_json, '$.assignedWorkerId') = ?")
+            params.append(worker_id)
+        if states:
+            placeholders = ",".join("?" for _ in states)
+            clauses.append(f"json_extract(payload_json, '$.state') IN ({placeholders})")
+            params.extend(sorted(states))
+        where = " AND ".join(clauses)
+        with self._lock, self._connect() as connection:
+            total = int(
+                connection.execute(
+                    f"SELECT COUNT(*) FROM entities WHERE {where}",
+                    tuple(params),
+                ).fetchone()[0]
+            )
+            rows = connection.execute(
+                f"SELECT payload_json FROM entities WHERE {where} "
+                "ORDER BY updated_at DESC, entity_id LIMIT ? OFFSET ?",
+                tuple([*params, limit, offset]),
+            ).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows], total
+
     def task_for_key(self, upstream_service: str, key: str) -> str | None:
         with self._lock, self._connect() as connection:
             row = connection.execute(
