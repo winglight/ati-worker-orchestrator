@@ -48,9 +48,14 @@ def worker(
     }
 
 
-def task(reference: str, *, capabilities: list[str] | None = None) -> dict:
+def task(
+    reference: str,
+    *,
+    capabilities: list[str] | None = None,
+    upstream_service: str = "ml-research",
+) -> dict:
     return {
-        "upstreamService": "ml-research",
+        "upstreamService": upstream_service,
         "upstreamTaskRef": reference,
         "taskType": "TRAIN_MODEL",
         "requiredCapabilities": capabilities or ["cpu", "python"],
@@ -61,11 +66,102 @@ def task(reference: str, *, capabilities: list[str] | None = None) -> dict:
     }
 
 
+def test_generic_task_contract_is_shared_by_independent_upstreams(tmp_path) -> None:
+    """The queue is infrastructure, not an ML/Strategy business repository."""
+
+    with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
+        assert client.post(
+            "/v1/workers", json=worker("shared-cpu", capacity=2)
+        ).status_code == 200
+
+        # Idempotency keys are deliberately identical.  Their namespace is the
+        # upstream service, so two unrelated callers cannot replay each other.
+        first = client.post(
+            "/v1/tasks",
+            json=task("job-1", upstream_service="forecast-service"),
+            headers={"Idempotency-Key": "dispatch-1"},
+        )
+        second = client.post(
+            "/v1/tasks",
+            json=task("job-1", upstream_service="document-analysis"),
+            headers={"Idempotency-Key": "dispatch-1"},
+        )
+
+        assert first.status_code == second.status_code == 201
+        assert first.json()["task"]["taskId"] != second.json()["task"]["taskId"]
+        assert first.json()["task"]["assignedWorkerId"] == "shared-cpu"
+        assert second.json()["task"]["assignedWorkerId"] == "shared-cpu"
+
+        forecast = client.get(
+            "/v1/tasks", params={"upstreamService": "forecast-service"}
+        ).json()
+        documents = client.get(
+            "/v1/tasks", params={"upstreamService": "document-analysis"}
+        ).json()
+        assert forecast["total"] == documents["total"] == 1
+        assert forecast["items"][0]["spec"]["upstreamService"] == "forecast-service"
+        assert documents["items"][0]["spec"]["upstreamService"] == "document-analysis"
+
+        # Business-specific identifiers must stay in the upstream service.  An
+        # accidental Strategy/Backtest field is rejected rather than persisted
+        # as a second source of business truth in the scheduler.
+        leaked_business_spec = task("job-2", upstream_service="forecast-service")
+        leaked_business_spec["strategyId"] = "strategy-owned-by-upstream"
+        rejected = client.post(
+            "/v1/tasks",
+            json=leaked_business_spec,
+            headers={"Idempotency-Key": "dispatch-2"},
+        )
+        assert rejected.status_code == 422
+
+
 def test_health_and_internal_api_has_no_cloud_auth(tmp_path) -> None:
     with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
         assert client.get("/healthz").json()["status"] == "ok"
         assert client.get("/v1/workers").status_code == 200
         assert client.post("/v1/tasks", json=task("job-1")).status_code == 428
+
+
+def test_operational_lists_are_paginated_inside_sqlite(tmp_path) -> None:
+    with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
+        for worker_id in ("local-1", "local-2", "local-3"):
+            assert client.post("/v1/workers", json=worker(worker_id)).status_code == 200
+        for index in range(3):
+            assert client.post(
+                "/v1/tasks",
+                json=task(f"job-{index}"),
+                headers={"Idempotency-Key": f"job-{index}"},
+            ).status_code == 201
+
+        workers_page = client.get("/v1/workers", params={"page": 2, "pageSize": 2})
+        tasks_page = client.get(
+            "/v1/tasks",
+            params={
+                "page": 1,
+                "pageSize": 2,
+                "upstreamService": "ml-research",
+                "state": "ASSIGNED",
+            },
+        )
+        images_page = client.get("/v1/image-templates", params={"pageSize": 1})
+        containers_page = client.get("/v1/containers", params={"pageSize": 1})
+        invalid = client.get("/v1/tasks", params={"pageSize": 101})
+
+    assert workers_page.json()["total"] == 3
+    assert workers_page.json()["page"] == 2
+    assert len(workers_page.json()["items"]) == 1
+    assert tasks_page.json()["total"] == 3
+    assert len(tasks_page.json()["items"]) == 2
+    assert all(item["state"] == "ASSIGNED" for item in tasks_page.json()["items"])
+    assert images_page.json()["total"] >= 1
+    assert len(images_page.json()["items"]) == 1
+    assert containers_page.json() == {
+        "items": [],
+        "total": 0,
+        "page": 1,
+        "pageSize": 1,
+    }
+    assert invalid.status_code == 422
 
 
 def test_task_lifecycle_capacity_and_idempotency(tmp_path) -> None:

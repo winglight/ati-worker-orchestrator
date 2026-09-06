@@ -49,6 +49,14 @@ DEFAULT_IMAGES = (
         "defaultCapabilities": ["cpu", "python"],
     },
     {
+        "imageTemplateId": "image-pytorch-cpu",
+        "name": "ATI PyTorch CPU",
+        "image": "ati/ml-pytorch-cpu@sha256:" + "4" * 64,
+        "digest": "sha256:" + "4" * 64,
+        "entrypoint": ["python", "-m", "ati_ml_runner"],
+        "defaultCapabilities": ["cpu", "checkpoint", "python"],
+    },
+    {
         "imageTemplateId": "image-pytorch-cuda",
         "name": "ATI PyTorch CUDA",
         "image": "ati/ml-pytorch-cuda@sha256:" + "2" * 64,
@@ -200,8 +208,30 @@ class OrchestratorService:
             if not states or task.state in states
         ]
 
+    def list_tasks_page(
+        self,
+        upstream_service: str | None = None,
+        *,
+        worker_id: str | None = None,
+        states: set[TaskState] | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[Task], int]:
+        rows, total = self.store.list_task_page(
+            upstream_service=upstream_service,
+            worker_id=worker_id,
+            states={state.value for state in states or set()},
+            limit=limit,
+            offset=offset,
+        )
+        return [Task.model_validate(item) for item in rows], total
+
     def list_workers(self) -> list[Worker]:
         return [Worker.model_validate(item) for item in self.store.list("worker")]
+
+    def list_workers_page(self, *, limit: int = 50, offset: int = 0) -> tuple[list[Worker], int]:
+        rows, total = self.store.list_page("worker", limit=limit, offset=offset)
+        return [Worker.model_validate(item) for item in rows], total
 
     async def register_worker(self, payload: WorkerRegistration) -> Worker:
         invalid_images = sorted(
@@ -785,6 +815,11 @@ class OrchestratorService:
     def list_images(self) -> list[dict[str, Any]]:
         return self.store.list("image")
 
+    def list_images_page(
+        self, *, limit: int = 50, offset: int = 0
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self.store.list_page("image", limit=limit, offset=offset)
+
     def save_image(self, image_id: str | None, payload: ImageTemplateWrite) -> dict[str, Any]:
         now = self._now().isoformat()
         identity = image_id or self._id("image")
@@ -888,6 +923,11 @@ class OrchestratorService:
 
     def list_containers(self) -> list[dict[str, Any]]:
         return self.store.list("container")
+
+    def list_containers_page(
+        self, *, limit: int = 50, offset: int = 0
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self.store.list_page("container", limit=limit, offset=offset)
 
     @staticmethod
     def _provider_cost(instance: dict[str, Any]) -> dict[str, str | int | None]:

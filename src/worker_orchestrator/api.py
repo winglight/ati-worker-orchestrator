@@ -46,13 +46,21 @@ async def list_tasks(
     upstream_service: str | None = Query(default=None, alias="upstreamService"),
     worker_id: str | None = Query(default=None, alias="workerId"),
     state: Annotated[list[TaskState] | None, Query()] = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100, alias="pageSize"),
 ) -> dict:
+    items, total = service(request).list_tasks_page(
+        upstream_service,
+        worker_id=worker_id,
+        states=set(state or ()),
+        limit=page_size,
+        offset=(page - 1) * page_size,
+    )
     return {
-        "items": service(request).list_tasks(
-            upstream_service,
-            worker_id=worker_id,
-            states=set(state or ()),
-        )
+        "items": items,
+        "total": total,
+        "page": page,
+        "pageSize": page_size,
     }
 
 
@@ -122,8 +130,15 @@ async def list_events(
 
 
 @router.get("/workers")
-async def list_workers(request: Request) -> dict:
-    return {"items": service(request).list_workers()}
+async def list_workers(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100, alias="pageSize"),
+) -> dict:
+    items, total = service(request).list_workers_page(
+        limit=page_size, offset=(page - 1) * page_size
+    )
+    return {"items": items, "total": total, "page": page, "pageSize": page_size}
 
 
 @router.post("/workers")
@@ -193,8 +208,15 @@ async def dry_run_placement(payload: TaskSpec, request: Request) -> dict:
 
 
 @router.get("/image-templates")
-async def list_images(request: Request) -> dict:
-    return {"items": service(request).list_images()}
+async def list_images(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100, alias="pageSize"),
+) -> dict:
+    items, total = service(request).list_images_page(
+        limit=page_size, offset=(page - 1) * page_size
+    )
+    return {"items": items, "total": total, "page": page, "pageSize": page_size}
 
 
 @router.post("/image-templates")
@@ -229,8 +251,15 @@ async def vast_search(payload: VastOfferSearch, request: Request) -> dict:
 
 
 @router.get("/containers")
-async def list_containers(request: Request) -> dict:
-    return {"items": service(request).list_containers()}
+async def list_containers(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100, alias="pageSize"),
+) -> dict:
+    items, total = service(request).list_containers_page(
+        limit=page_size, offset=(page - 1) * page_size
+    )
+    return {"items": items, "total": total, "page": page, "pageSize": page_size}
 
 
 @router.post("/containers")
