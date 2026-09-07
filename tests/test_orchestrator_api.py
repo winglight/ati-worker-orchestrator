@@ -15,6 +15,8 @@ class FakeVastProvider:
 
     def __init__(self) -> None:
         self.create_calls: list[tuple[int, dict]] = []
+        self.manage_calls: list[tuple[int, str]] = []
+        self.destroy_calls: list[int] = []
         self.instances: list[dict] = []
 
     async def create_instance(self, offer_id: int, body: dict) -> dict:
@@ -25,9 +27,11 @@ class FakeVastProvider:
         return self.instances
 
     async def manage_instance(self, instance_id: int, state: str) -> dict:
+        self.manage_calls.append((instance_id, state))
         return {"success": True, "id": instance_id, "state": state}
 
     async def destroy_instance(self, instance_id: int) -> dict:
+        self.destroy_calls.append(instance_id)
         return {"success": True, "id": instance_id}
 
 
@@ -53,6 +57,7 @@ def task(
     *,
     capabilities: list[str] | None = None,
     upstream_service: str = "ml-research",
+    max_attempts: int = 2,
 ) -> dict:
     return {
         "upstreamService": upstream_service,
@@ -62,7 +67,7 @@ def task(
         "preferredLocations": ["LOCAL", "NETWORK", "CLOUD"],
         "imageTemplateId": "image-python-cpu",
         "command": ["python", "-m", "ati_ml_runner", "train", reference],
-        "maxAttempts": 2,
+        "maxAttempts": max_attempts,
     }
 
 
@@ -219,6 +224,55 @@ def test_task_lifecycle_capacity_and_idempotency(tmp_path) -> None:
         assert scheduled_second["assignedWorkerId"] == "local-1"
 
 
+def test_running_task_logs_are_lease_scoped_durable_and_bounded(tmp_path) -> None:
+    with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
+        client.post("/v1/workers", json=worker("local-logs"))
+        assigned = client.post(
+            "/v1/tasks",
+            json=task("job-with-logs"),
+            headers={"Idempotency-Key": "job-with-logs"},
+        ).json()["task"]
+        task_id = assigned["taskId"]
+
+        rejected = client.post(
+            f"/v1/tasks/{task_id}:append-logs",
+            json={
+                "leaseId": assigned["leaseId"],
+                "entries": [{"stream": "STDERR", "message": "too early"}],
+            },
+        )
+        assert rejected.status_code == 409
+        client.post(
+            f"/v1/tasks/{task_id}:start", json={"leaseId": assigned["leaseId"]}
+        ).raise_for_status()
+
+        for offset in range(0, 510, 50):
+            response = client.post(
+                f"/v1/tasks/{task_id}:append-logs",
+                json={
+                    "leaseId": assigned["leaseId"],
+                    "entries": [
+                        {"stream": "STDERR", "message": f"line {index}"}
+                        for index in range(offset, min(offset + 50, 510))
+                    ],
+                },
+            )
+            assert response.status_code == 200
+
+        detail = client.get(f"/v1/tasks/{task_id}").json()["task"]
+        listed = client.get("/v1/tasks").json()["items"][0]
+        events = client.get(
+            "/v1/events", params={"upstreamService": "ml-research"}
+        ).json()["items"]
+
+    assert len(detail["logs"]) == 500
+    assert detail["logs"][0]["message"] == "line 10"
+    assert detail["logs"][-1]["message"] == "line 509"
+    assert detail["logsTruncated"] is True
+    assert listed["logs"] == []
+    assert sum(event["eventType"] == "task.logs.appended" for event in events) == 11
+
+
 @pytest.mark.asyncio
 async def test_concurrent_idempotent_creation_has_one_task_and_one_creation_event(
     tmp_path,
@@ -342,7 +396,16 @@ def test_cancel_releases_slot_and_event_stream_is_ordered(tmp_path) -> None:
             headers={"Idempotency-Key": "job-2"},
         ).json()["task"]
         assert second["state"] == "WAITING_FOR_EXECUTOR"
-        assert client.post(f"/v1/tasks/{first['taskId']}:cancel").status_code == 200
+        assert client.post(
+            f"/v1/tasks/{first['taskId']}:cancel",
+            headers={"Idempotency-Key": "cancel-first"},
+        ).status_code == 200
+        replay = client.post(
+            f"/v1/tasks/{first['taskId']}:cancel",
+            headers={"Idempotency-Key": "cancel-first"},
+        )
+        assert replay.status_code == 200
+        assert replay.json()["task"]["state"] == "CANCELLED"
         assert client.get(f"/v1/tasks/{second['taskId']}").json()["task"]["state"] == "ASSIGNED"
 
         events = client.get("/v1/events", params={"upstreamService": "ml-research"}).json()["items"]
@@ -352,12 +415,64 @@ def test_cancel_releases_slot_and_event_stream_is_ordered(tmp_path) -> None:
             "task.assigned",
             "task.cancelled",
         }
+        assert sum(item["eventType"] == "task.cancelled" for item in events) == 1
+
+
+def test_retry_requires_key_and_same_key_cannot_schedule_twice(tmp_path) -> None:
+    with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
+        client.post("/v1/workers", json=worker("local-retry"))
+        assigned = client.post(
+            "/v1/tasks",
+            json=task("retry-job"),
+            headers={"Idempotency-Key": "retry-job"},
+        ).json()["task"]
+        client.post(
+            f"/v1/tasks/{assigned['taskId']}:start",
+            json={"leaseId": assigned["leaseId"]},
+        ).raise_for_status()
+        client.post(
+            f"/v1/tasks/{assigned['taskId']}:complete",
+            json={
+                "leaseId": assigned["leaseId"],
+                "succeeded": False,
+                "error": {"code": "EXPECTED_TEST_FAILURE"},
+            },
+        ).raise_for_status()
+
+        assert client.post(f"/v1/tasks/{assigned['taskId']}:retry").status_code == 428
+        first = client.post(
+            f"/v1/tasks/{assigned['taskId']}:retry",
+            headers={"Idempotency-Key": "retry-once"},
+        )
+        replay = client.post(
+            f"/v1/tasks/{assigned['taskId']}:retry",
+            headers={"Idempotency-Key": "retry-once"},
+        )
+        events = client.get(
+            "/v1/events", params={"upstreamService": "ml-research"}
+        ).json()["items"]
+
+    assert first.status_code == replay.status_code == 200
+    assert first.json()["task"]["attempt"] == replay.json()["task"]["attempt"] == 2
+    assert sum(event["eventType"] == "task.retry_requested" for event in events) == 1
 
 
 def test_image_template_lifecycle_and_provider_status(tmp_path) -> None:
     with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
         created = client.post(
             "/v1/image-templates",
+            headers={"Idempotency-Key": "create-python-cpu-image"},
+            json={
+                "name": "Python CPU",
+                "image": f"registry.example/ati/python-cpu@sha256:{'a' * 64}",
+                "digest": f"sha256:{'a' * 64}",
+                "entrypoint": ["python", "-m", "ati_ml_runner"],
+                "defaultCapabilities": ["cpu", "python"],
+            },
+        ).json()["imageTemplate"]
+        replay_created = client.post(
+            "/v1/image-templates",
+            headers={"Idempotency-Key": "create-python-cpu-image"},
             json={
                 "name": "Python CPU",
                 "image": f"registry.example/ati/python-cpu@sha256:{'a' * 64}",
@@ -367,11 +482,48 @@ def test_image_template_lifecycle_and_provider_status(tmp_path) -> None:
             },
         ).json()["imageTemplate"]
         assert created["state"] == "DRAFT"
-        verified = client.post(f"/v1/image-templates/{created['imageTemplateId']}:verify").json()[
+        verified = client.post(
+            f"/v1/image-templates/{created['imageTemplateId']}:verify",
+            headers={"Idempotency-Key": "verify-python-cpu-image"},
+        ).json()[
             "imageTemplate"
         ]
+        replay_verified = client.post(
+            f"/v1/image-templates/{created['imageTemplateId']}:verify",
+            headers={"Idempotency-Key": "verify-python-cpu-image"},
+        ).json()["imageTemplate"]
         assert verified["state"] == "VERIFIED"
+        assert replay_created["imageTemplateId"] == created["imageTemplateId"]
+        assert replay_verified["verifiedAt"] == verified["verifiedAt"]
+        image_events = client.get(
+            "/v1/events", params={"upstreamService": "image"}
+        ).json()["items"]
+        assert sum(event["eventType"] == "image.created" for event in image_events) == 1
+        assert sum(event["eventType"] == "image.verified" for event in image_events) == 1
         assert client.get("/v1/providers/vast-ai/status").json()["configured"] is False
+
+
+def test_image_verification_rejects_a_reference_with_a_different_digest(tmp_path) -> None:
+    with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
+        draft = client.post(
+            "/v1/image-templates",
+            headers={"Idempotency-Key": "create-mismatched-image"},
+            json={
+                "name": "Mismatched image",
+                "image": f"registry.example/ati/python-cpu@sha256:{'a' * 64}",
+                "digest": f"sha256:{'b' * 64}",
+                "entrypoint": ["python", "-m", "ati_ml_runner"],
+                "defaultCapabilities": ["cpu", "python"],
+            },
+        ).json()["imageTemplate"]
+
+        response = client.post(
+            f"/v1/image-templates/{draft['imageTemplateId']}:verify",
+            headers={"Idempotency-Key": "verify-mismatched-image"},
+        )
+
+        assert response.status_code == 409
+        assert response.json()["detail"] == "image_reference_digest_mismatch"
 
 
 def test_vast_create_is_reserved_before_paid_call_and_idempotent(tmp_path) -> None:
@@ -407,6 +559,45 @@ def test_vast_create_is_reserved_before_paid_call_and_idempotent(tmp_path) -> No
     assert fake.create_calls[0][1]["label"].startswith(
         f"ati-orchestrator:{first.json()['container']['containerId']}:"
     )
+
+
+def test_vast_lifecycle_commands_require_keys_and_do_not_repeat_provider_calls(
+    tmp_path,
+) -> None:
+    app = create_app(database_path=str(tmp_path / "state.db"))
+    fake = FakeVastProvider()
+    app.state.orchestrator.vast = fake
+    with TestClient(app) as client:
+        created = client.post(
+            "/v1/containers",
+            json={
+                "offerId": 42,
+                "imageTemplateId": "image-pytorch-cuda",
+                "label": "lifecycle-gpu",
+            },
+            headers={"Idempotency-Key": "create-lifecycle-gpu"},
+        ).json()["container"]
+        container_id = created["containerId"]
+
+        assert client.post(f"/v1/containers/{container_id}:start").status_code == 428
+        for _ in range(2):
+            assert client.post(
+                f"/v1/containers/{container_id}:start",
+                headers={"Idempotency-Key": "start-lifecycle-gpu"},
+            ).status_code == 200
+        for _ in range(2):
+            assert client.post(
+                f"/v1/containers/{container_id}:stop",
+                headers={"Idempotency-Key": "stop-lifecycle-gpu"},
+            ).status_code == 200
+        for _ in range(2):
+            assert client.delete(
+                f"/v1/containers/{container_id}",
+                headers={"Idempotency-Key": "destroy-lifecycle-gpu"},
+            ).status_code == 204
+
+    assert fake.manage_calls == [(707, "running"), (707, "stopped")]
+    assert fake.destroy_calls == [707]
 
 
 def test_vast_reconcile_updates_cost_recovers_pending_and_surfaces_orphan(tmp_path) -> None:
@@ -466,6 +657,56 @@ def test_vast_reconcile_updates_cost_recovers_pending_and_surfaces_orphan(tmp_pa
     assert orphan["providerInstanceId"] == 808
 
 
+def test_vast_reconcile_completes_a_lost_lifecycle_receipt(tmp_path) -> None:
+    app = create_app(database_path=str(tmp_path / "state.db"))
+    fake = FakeVastProvider()
+    app.state.orchestrator.vast = fake
+    with TestClient(app) as client:
+        created = client.post(
+            "/v1/containers",
+            json={
+                "offerId": 42,
+                "imageTemplateId": "image-pytorch-cuda",
+                "label": "recover-stop",
+            },
+            headers={"Idempotency-Key": "create-recover-stop"},
+        ).json()["container"]
+        pending = {
+            **created,
+            "pendingCommand": "STOPPED",
+            "pendingCommandKey": "stop-receipt-lost",
+        }
+        app.state.orchestrator.store.reserve_entity_once(
+            namespace=f"provider-container-command:{created['containerId']}:STOPPED",
+            idempotency_key="stop-receipt-lost",
+            entity_type="container",
+            entity_id=created["containerId"],
+            payload=pending,
+            created_at=created["createdAt"],
+        )
+        fake.instances = [
+            {
+                "id": 707,
+                "label": created["providerLabel"],
+                "actual_status": "stopped",
+                "image_uuid": created["image"],
+                "dph_total": 0.0,
+                "client_run_time": 0,
+            }
+        ]
+        report = client.post("/v1/providers/vast-ai/containers:reconcile")
+        replay = client.post(
+            f"/v1/containers/{created['containerId']}:stop",
+            headers={"Idempotency-Key": "stop-receipt-lost"},
+        )
+
+    assert report.status_code == replay.status_code == 200
+    assert replay.json()["container"]["state"] == "STOPPED"
+    assert replay.json()["container"]["lastCommandKey"] == "stop-receipt-lost"
+    assert replay.json()["container"]["pendingCommandKey"] is None
+    assert fake.manage_calls == []
+
+
 def test_task_rejects_unknown_or_unverified_image(tmp_path) -> None:
     with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
         missing = task("unknown-image")
@@ -478,6 +719,7 @@ def test_task_rejects_unknown_or_unverified_image(tmp_path) -> None:
         )
         draft = client.post(
             "/v1/image-templates",
+            headers={"Idempotency-Key": "create-mutable-image"},
             json={
                 "name": "Mutable image",
                 "image": "registry.example/ati/python-cpu:latest",
@@ -493,7 +735,11 @@ def test_task_rejects_unknown_or_unverified_image(tmp_path) -> None:
             == 409
         )
         assert (
-            client.post(f"/v1/image-templates/{draft['imageTemplateId']}:verify").status_code == 409
+            client.post(
+                f"/v1/image-templates/{draft['imageTemplateId']}:verify",
+                headers={"Idempotency-Key": "verify-mutable-image"},
+            ).status_code
+            == 409
         )
 
 
@@ -565,6 +811,44 @@ def test_assignment_filter_and_stale_worker_recovery(tmp_path) -> None:
         )
 
 
+def test_valid_heartbeat_reactivates_offline_worker_and_reschedules(tmp_path) -> None:
+    app = create_app(database_path=str(tmp_path / "state.db"))
+    with TestClient(app) as client:
+        client.post("/v1/workers", json=worker("local-reconnect"))
+        assigned = client.post(
+            "/v1/tasks",
+            json=task("reconnect-me"),
+            headers={"Idempotency-Key": "reconnect-me"},
+        ).json()["task"]
+        raw = app.state.orchestrator.store.get("worker", "local-reconnect")
+        raw["lastHeartbeatAt"] = (
+            datetime.now(UTC) - timedelta(minutes=5)
+        ).isoformat()
+        app.state.orchestrator.store.put(
+            "worker", "local-reconnect", raw, raw["lastHeartbeatAt"]
+        )
+        client.post(
+            "/v1/maintenance/reap-stale-workers",
+            params={"staleAfterSeconds": 30},
+        )
+
+        heartbeat = client.post(
+            "/v1/workers/local-reconnect:heartbeat",
+            json={"runningTaskIds": []},
+        )
+        rescheduled = client.get(f"/v1/tasks/{assigned['taskId']}").json()["task"]
+        events = client.get(
+            "/v1/events", params={"upstreamService": "worker"}
+        ).json()["items"]
+
+    assert heartbeat.status_code == 200
+    assert heartbeat.json()["worker"]["state"] == "ACTIVE"
+    assert rescheduled["state"] == "ASSIGNED"
+    assert rescheduled["assignedWorkerId"] == "local-reconnect"
+    assert rescheduled["leaseId"] != assigned["leaseId"]
+    assert any(event["eventType"] == "worker.reconnected" for event in events)
+
+
 def test_revoke_invalidates_active_lease_and_requeues_to_another_worker(tmp_path) -> None:
     with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
         client.post("/v1/workers", json=worker("local-a"))
@@ -575,13 +859,21 @@ def test_revoke_invalidates_active_lease_and_requeues_to_another_worker(tmp_path
         ).json()["task"]
         assert assigned["assignedWorkerId"] == "local-a"
         client.post("/v1/workers", json=worker("local-b"))
-        revoked = client.post("/v1/workers/local-a:revoke")
+        revoked = client.post(
+            "/v1/workers/local-a:revoke",
+            headers={"Idempotency-Key": "revoke-local-a"},
+        )
+        replay = client.post(
+            "/v1/workers/local-a:revoke",
+            headers={"Idempotency-Key": "revoke-local-a"},
+        )
         reassigned = client.get(f"/v1/tasks/{assigned['taskId']}").json()["task"]
         late = client.post(
             f"/v1/tasks/{assigned['taskId']}:complete",
             json={"leaseId": assigned["leaseId"], "succeeded": True},
         )
     assert revoked.json()["worker"]["state"] == "REVOKED"
+    assert replay.json()["worker"]["state"] == "REVOKED"
     assert reassigned["state"] == "ASSIGNED"
     assert reassigned["assignedWorkerId"] == "local-b"
     assert reassigned["leaseId"] != assigned["leaseId"]
@@ -662,3 +954,67 @@ def test_expired_lease_survives_restart_and_waits_for_worker_reregistration(tmp_
     assert reassigned["state"] == "ASSIGNED"
     assert reassigned["leaseId"] != original["leaseId"]
     assert reassigned["attempt"] == 2
+
+
+def test_single_attempt_task_fails_closed_after_agent_loss_and_reconnects_worker(
+    tmp_path,
+) -> None:
+    """Strategy Studio tasks must not rerun after an ambiguous agent loss."""
+
+    database = str(tmp_path / "state.db")
+    now = datetime(2026, 9, 6, 10, 0, tzinfo=UTC)
+    first_app = create_app(database_path=database, lease_seconds=30)
+    first_app.state.orchestrator._now = lambda: now
+    with TestClient(first_app) as client:
+        client.post(
+            "/v1/workers",
+            json=worker(
+                "local-ati-core-01",
+                capabilities=["ati-core", "cpu", "python"],
+                image_template_ids=["image-ati-core"],
+            ),
+        )
+        original = client.post(
+            "/v1/tasks",
+            json={
+                **task(
+                    "sbt-agent-loss",
+                    capabilities=["ati-core", "cpu"],
+                    upstream_service="strategy-studio",
+                    max_attempts=1,
+                ),
+                "taskType": "BACKTEST",
+                "imageTemplateId": "image-ati-core",
+            },
+            headers={"Idempotency-Key": "strategy-studio:BACKTEST:sbt-agent-loss"},
+        ).json()["task"]
+        client.post(
+            f"/v1/tasks/{original['taskId']}:start",
+            json={"leaseId": original["leaseId"]},
+        )
+
+    restarted_app = create_app(database_path=database, lease_seconds=30)
+    restarted_app.state.orchestrator._now = lambda: now + timedelta(seconds=31)
+    with TestClient(restarted_app) as client:
+        failed = client.get(f"/v1/tasks/{original['taskId']}").json()["task"]
+        late = client.post(
+            f"/v1/tasks/{original['taskId']}:complete",
+            json={"leaseId": original["leaseId"], "succeeded": True},
+        )
+        heartbeat = client.post(
+            "/v1/workers/local-ati-core-01:heartbeat",
+            json={"runningTaskIds": []},
+        )
+        after_reconnect = client.get(
+            f"/v1/tasks/{original['taskId']}"
+        ).json()["task"]
+
+    assert failed["state"] == "FAILED"
+    assert failed["attempt"] == 1
+    assert failed["leaseId"] is None
+    assert failed["error"] == {"code": "LEASE_EXPIRED", "retryable": False}
+    assert late.status_code == 409
+    assert heartbeat.status_code == 200
+    assert heartbeat.json()["worker"]["state"] == "ACTIVE"
+    assert after_reconnect["state"] == "FAILED"
+    assert after_reconnect["attempt"] == 1

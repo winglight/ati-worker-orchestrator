@@ -12,6 +12,7 @@ from .contracts import (
     Location,
     Task,
     TaskCompletion,
+    TaskLogAppend,
     TaskSpec,
     TaskStart,
     TaskState,
@@ -192,6 +193,13 @@ class OrchestratorService:
             raise OrchestratorNotFound("task_not_found")
         return Task.model_validate(payload)
 
+    def get_task_detail(self, task_id: str) -> Task:
+        task = self.get_task(task_id)
+        logs, logs_truncated = self.store.task_logs(task_id)
+        return task.model_copy(
+            update={"logs": logs, "logs_truncated": logs_truncated}
+        )
+
     def list_tasks(
         self,
         upstream_service: str | None = None,
@@ -299,8 +307,13 @@ class OrchestratorService:
                 renewed.model_dump(mode="json", by_alias=True),
                 now.isoformat(),
             )
+        reconnected = worker.state is WorkerState.OFFLINE
         worker = worker.model_copy(
-            update={"running_tasks": len(assigned), "last_heartbeat_at": now}
+            update={
+                "state": WorkerState.ACTIVE if reconnected else worker.state,
+                "running_tasks": len(assigned),
+                "last_heartbeat_at": now,
+            }
         )
         self.store.put(
             "worker",
@@ -308,6 +321,13 @@ class OrchestratorService:
             worker.model_dump(mode="json", by_alias=True),
             worker.last_heartbeat_at.isoformat(),
         )
+        if reconnected:
+            self._event(
+                "worker",
+                "worker.reconnected",
+                worker_id,
+                {"state": WorkerState.ACTIVE},
+            )
         await self.schedule()
         return worker
 
@@ -390,10 +410,15 @@ class OrchestratorService:
             await self.schedule()
         return {"tasksRequeued": requeued, "tasksFailed": failed}
 
-    async def set_worker_state(self, worker_id: str, state: WorkerState) -> Worker:
+    async def set_worker_state(
+        self, worker_id: str, state: WorkerState, idempotency_key: str
+    ) -> Worker:
         payload = self.store.get("worker", worker_id)
         if payload is None:
             raise OrchestratorNotFound("worker_not_found")
+        namespace = f"worker-command:{worker_id}:{state.value.lower()}"
+        if self.store.task_for_key(namespace, idempotency_key) == worker_id:
+            return Worker.model_validate(payload)
         now = self._now()
         worker = Worker.model_validate(payload).model_copy(
             update={
@@ -402,13 +427,22 @@ class OrchestratorService:
                 **({"running_tasks": 0} if state is WorkerState.REVOKED else {}),
             }
         )
-        self.store.put(
-            "worker",
-            worker_id,
-            worker.model_dump(mode="json", by_alias=True),
-            worker.last_heartbeat_at.isoformat(),
-        )
-        self._event("worker", "worker.state", worker_id, {"state": state})
+        entities = [
+            (
+                "worker",
+                worker_id,
+                worker.model_dump(mode="json", by_alias=True),
+                worker.last_heartbeat_at.isoformat(),
+            )
+        ]
+        events = [
+            {
+                "upstreamService": "worker",
+                "eventType": "worker.state",
+                "subjectId": worker_id,
+                "payload": {"state": state},
+            }
+        ]
         if state is WorkerState.REVOKED:
             for task in self.list_tasks(
                 worker_id=worker_id,
@@ -427,18 +461,36 @@ class OrchestratorService:
                         "updated_at": now,
                     }
                 )
-                self.store.put(
-                    "task",
-                    recovered.task_id,
-                    recovered.model_dump(mode="json", by_alias=True),
-                    now.isoformat(),
+                entities.append(
+                    (
+                        "task",
+                        recovered.task_id,
+                        recovered.model_dump(mode="json", by_alias=True),
+                        now.isoformat(),
+                    )
                 )
-                self._event(
-                    task.spec.upstream_service,
-                    "task.requeued" if can_retry else "task.failed",
-                    task.task_id,
-                    {"reason": "WORKER_REVOKED", "previousWorkerId": worker_id},
+                events.append(
+                    {
+                        "upstreamService": task.spec.upstream_service,
+                        "eventType": "task.requeued" if can_retry else "task.failed",
+                        "subjectId": task.task_id,
+                        "payload": {
+                            "reason": "WORKER_REVOKED",
+                            "previousWorkerId": worker_id,
+                        },
+                    }
                 )
+        applied = self.store.put_many_with_events_once(
+            entities,
+            idempotency_namespace=namespace,
+            idempotency_key=idempotency_key,
+            result_entity_id=worker_id,
+            events=events,
+            created_at=now.isoformat(),
+        )
+        if not applied:
+            return Worker.model_validate(self.store.get("worker", worker_id))
+        if state is WorkerState.REVOKED:
             await self.schedule()
         elif state is WorkerState.ACTIVE:
             await self.schedule()
@@ -697,6 +749,23 @@ class OrchestratorService:
         await self.schedule()
         return task
 
+    async def append_task_logs(self, task_id: str, payload: TaskLogAppend) -> int:
+        task = self.get_task(task_id)
+        now = self._now()
+        if (
+            task.lease_id != payload.lease_id
+            or task.state is not TaskState.RUNNING
+            or task.lease_expires_at is None
+            or task.lease_expires_at <= now
+        ):
+            raise OrchestratorConflict("invalid_or_expired_lease")
+        return self.store.append_task_logs(
+            task_id=task_id,
+            entries=[entry.model_dump(mode="json") for entry in payload.entries],
+            upstream_service=task.spec.upstream_service,
+            created_at=now.isoformat(),
+        )
+
     async def start_task(self, task_id: str, payload: TaskStart) -> Task:
         task = self.get_task(task_id)
         now = self._now()
@@ -748,8 +817,11 @@ class OrchestratorService:
             }
         )
 
-    async def cancel_task(self, task_id: str) -> Task:
+    async def cancel_task(self, task_id: str, idempotency_key: str) -> Task:
         task = self.get_task(task_id)
+        namespace = f"task-command:{task.spec.upstream_service}:{task_id}:cancel"
+        if self.store.task_for_key(namespace, idempotency_key) == task_id:
+            return task
         if task.state in {TaskState.SUCCEEDED, TaskState.FAILED, TaskState.CANCELLED}:
             raise OrchestratorConflict("task_is_terminal")
         now = self._now()
@@ -778,19 +850,27 @@ class OrchestratorService:
                     now.isoformat(),
                 )
             )
-        self.store.put_many_with_event(
+        applied = self.store.put_many_with_event_once(
             entities,
+            idempotency_namespace=namespace,
+            idempotency_key=idempotency_key,
+            result_entity_id=task_id,
             upstream_service=task.spec.upstream_service,
             event_type="task.cancelled",
             subject_id=task_id,
             event_payload={"state": task.state},
             created_at=now.isoformat(),
         )
+        if not applied:
+            return self.get_task(task_id)
         await self.schedule()
         return task
 
-    async def retry_task(self, task_id: str) -> Task:
+    async def retry_task(self, task_id: str, idempotency_key: str) -> Task:
         task = self.get_task(task_id)
+        namespace = f"task-command:{task.spec.upstream_service}:{task_id}:retry"
+        if self.store.task_for_key(namespace, idempotency_key) == task_id:
+            return task
         if task.state is not TaskState.FAILED or task.attempt >= task.spec.max_attempts:
             raise OrchestratorConflict("task_not_retryable")
         now = self._now()
@@ -804,9 +884,19 @@ class OrchestratorService:
                 "updated_at": now,
             }
         )
-        self.store.put(
-            "task", task_id, task.model_dump(mode="json", by_alias=True), now.isoformat()
+        applied = self.store.put_many_with_event_once(
+            [("task", task_id, task.model_dump(mode="json", by_alias=True), now.isoformat())],
+            idempotency_namespace=namespace,
+            idempotency_key=idempotency_key,
+            result_entity_id=task_id,
+            upstream_service=task.spec.upstream_service,
+            event_type="task.retry_requested",
+            subject_id=task_id,
+            event_payload={"state": task.state, "attempt": task.attempt},
+            created_at=now.isoformat(),
         )
+        if not applied:
+            return self.get_task(task_id)
         return (await self.schedule(task_id)) or task
 
     def events(self, after: int, upstream_service: str | None) -> list[dict[str, Any]]:
@@ -820,7 +910,19 @@ class OrchestratorService:
     ) -> tuple[list[dict[str, Any]], int]:
         return self.store.list_page("image", limit=limit, offset=offset)
 
-    def save_image(self, image_id: str | None, payload: ImageTemplateWrite) -> dict[str, Any]:
+    def save_image(
+        self,
+        image_id: str | None,
+        payload: ImageTemplateWrite,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        namespace = f"image-template:{'create' if image_id is None else f'update:{image_id}'}"
+        replay_id = self.store.task_for_key(namespace, idempotency_key)
+        if replay_id:
+            replay = self.store.get("image", replay_id)
+            if replay is None:
+                raise OrchestratorConflict("image_command_replay_corrupt")
+            return replay
         now = self._now().isoformat()
         identity = image_id or self._id("image")
         item = {
@@ -829,21 +931,56 @@ class OrchestratorService:
             "state": "DRAFT",
             "updatedAt": now,
         }
-        self.store.put("image", identity, item, now)
+        applied = self.store.put_many_with_event_once(
+            [("image", identity, item, now)],
+            idempotency_namespace=namespace,
+            idempotency_key=idempotency_key,
+            result_entity_id=identity,
+            upstream_service="image",
+            event_type="image.created" if image_id is None else "image.updated",
+            subject_id=identity,
+            event_payload={"state": "DRAFT"},
+            created_at=now,
+        )
+        if not applied:
+            replay = self.store.get("image", identity)
+            if replay is None:
+                raise OrchestratorConflict("image_command_replay_corrupt")
+            return replay
         return item
 
-    def verify_image(self, image_id: str) -> dict[str, Any]:
+    def verify_image(self, image_id: str, idempotency_key: str) -> dict[str, Any]:
         item = self.store.get("image", image_id)
         if item is None:
             raise OrchestratorNotFound("image_not_found")
+        namespace = f"image-template:verify:{image_id}"
+        if self.store.task_for_key(namespace, idempotency_key) == image_id:
+            return item
         if not _DIGEST_PATTERN.fullmatch(str(item.get("digest") or "")):
             raise OrchestratorConflict("immutable_sha256_digest_required")
         if "@sha256:" not in str(item.get("image") or ""):
             raise OrchestratorConflict("digest_pinned_image_reference_required")
+        if not str(item.get("image") or "").endswith(f"@{item['digest']}"):
+            raise OrchestratorConflict("image_reference_digest_mismatch")
         if not list(item.get("entrypoint") or ()):
             raise OrchestratorConflict("image_entrypoint_allowlist_required")
         item = {**item, "state": "VERIFIED", "verifiedAt": self._now().isoformat()}
-        self.store.put("image", image_id, item, item["verifiedAt"])
+        applied = self.store.put_many_with_event_once(
+            [("image", image_id, item, item["verifiedAt"])],
+            idempotency_namespace=namespace,
+            idempotency_key=idempotency_key,
+            result_entity_id=image_id,
+            upstream_service="image",
+            event_type="image.verified",
+            subject_id=image_id,
+            event_payload={"state": "VERIFIED", "digest": item.get("digest")},
+            created_at=item["verifiedAt"],
+        )
+        if not applied:
+            replay = self.store.get("image", image_id)
+            if replay is None:
+                raise OrchestratorConflict("image_command_replay_corrupt")
+            return replay
         return item
 
     async def vast_search(self, payload: VastOfferSearch) -> dict[str, Any]:
@@ -965,7 +1102,7 @@ class OrchestratorService:
     def _reconciled_container(
         self, record: dict[str, Any], instance: dict[str, Any], now: str
     ) -> dict[str, Any]:
-        return {
+        reconciled = {
             **record,
             "providerInstanceId": int(instance["id"]),
             "state": self._provider_state(instance.get("actual_status")),
@@ -974,6 +1111,16 @@ class OrchestratorService:
             **self._provider_cost(instance),
             "lastReconciledAt": now,
         }
+        desired = str(record.get("pendingCommand") or "").upper()
+        if desired in {"RUNNING", "STOPPED"} and reconciled["state"] == desired:
+            reconciled.update(
+                {
+                    "lastCommandKey": record.get("pendingCommandKey"),
+                    "pendingCommand": None,
+                    "pendingCommandKey": None,
+                }
+            )
+        return reconciled
 
     async def reconcile_vast_containers(self) -> dict[str, Any]:
         """Converge durable records with Vast and surface orphan rentals."""
@@ -1002,13 +1149,25 @@ class OrchestratorService:
             if instance is None:
                 instance = by_label.get(str(record.get("providerLabel") or ""))
             if instance is None:
-                reconciled = {
-                    **record,
-                    "state": "MISSING",
-                    "providerStatus": "not_found",
-                    "lastReconciledAt": now,
-                }
-                missing += 1
+                if record.get("pendingCommand") == "DESTROY":
+                    reconciled = {
+                        **record,
+                        "state": "DESTROYED",
+                        "destroyedAt": now,
+                        "lastCommandKey": record.get("pendingCommandKey"),
+                        "pendingCommand": None,
+                        "pendingCommandKey": None,
+                        "providerStatus": "not_found",
+                        "lastReconciledAt": now,
+                    }
+                else:
+                    reconciled = {
+                        **record,
+                        "state": "MISSING",
+                        "providerStatus": "not_found",
+                        "lastReconciledAt": now,
+                    }
+                    missing += 1
             else:
                 matched_ids.add(int(instance["id"]))
                 reconciled = self._reconciled_container(record, instance, now)
@@ -1073,24 +1232,87 @@ class OrchestratorService:
             "reconciledAt": now,
         }
 
-    async def vast_manage(self, container_id: str, state: str) -> dict[str, Any]:
+    def _reserve_vast_command(
+        self, container_id: str, command: str, idempotency_key: str
+    ) -> tuple[dict[str, Any], bool]:
         record = self.store.get("container", container_id)
         if record is None:
             raise OrchestratorNotFound("container_not_found")
+        if command != "DESTROY" and record.get("state") == "DESTROYED":
+            raise OrchestratorConflict("container_destroyed")
+        if command == "DESTROY" and record.get("state") == "DESTROYED":
+            return record, False
+        if record.get("lastCommandKey") == idempotency_key:
+            return record, False
+        if record.get("providerInstanceId") is None:
+            raise OrchestratorConflict("container_provider_instance_missing")
+        pending_key = record.get("pendingCommandKey")
+        if pending_key:
+            raise OrchestratorConflict("container_command_replay_superseded")
+        now = self._now().isoformat()
+        pending = {
+            **record,
+            "pendingCommand": command,
+            "pendingCommandKey": idempotency_key,
+            "updatedAt": now,
+        }
+        _, created = self.store.reserve_entity_once(
+            namespace=f"provider-container-command:{container_id}:{command}",
+            idempotency_key=idempotency_key,
+            entity_type="container",
+            entity_id=container_id,
+            payload=pending,
+            created_at=now,
+        )
+        if not created:
+            current = self.store.get("container", container_id)
+            if current and current.get("lastCommandKey") == idempotency_key:
+                return current, False
+            raise OrchestratorConflict("container_command_pending_reconciliation")
+        return pending, True
+
+    async def vast_manage(
+        self, container_id: str, state: str, idempotency_key: str
+    ) -> dict[str, Any]:
+        command = state.upper()
+        record, execute = self._reserve_vast_command(
+            container_id, command, idempotency_key
+        )
+        if not execute:
+            return record
         await self.vast.manage_instance(int(record["providerInstanceId"]), state.lower())
         record = {
             **record,
             "desiredState": state.upper(),
             "state": "PROVISIONING",
+            "lastCommandKey": idempotency_key,
+            "pendingCommand": None,
+            "pendingCommandKey": None,
             "updatedAt": self._now().isoformat(),
         }
         self.store.put("container", container_id, record, record["updatedAt"])
+        self._event(
+            "provider",
+            "container.state_requested",
+            container_id,
+            {"desiredState": state.upper()},
+        )
         return record
 
-    async def vast_destroy(self, container_id: str) -> None:
-        record = self.store.get("container", container_id)
-        if record is None:
-            raise OrchestratorNotFound("container_not_found")
+    async def vast_destroy(self, container_id: str, idempotency_key: str) -> None:
+        record, execute = self._reserve_vast_command(
+            container_id, "DESTROY", idempotency_key
+        )
+        if not execute:
+            return
         await self.vast.destroy_instance(int(record["providerInstanceId"]))
-        record = {**record, "state": "DESTROYED", "destroyedAt": self._now().isoformat()}
+        record = {
+            **record,
+            "state": "DESTROYED",
+            "lastCommandKey": idempotency_key,
+            "pendingCommand": None,
+            "pendingCommandKey": None,
+            "destroyedAt": self._now().isoformat(),
+        }
         self.store.put("container", container_id, record, record["destroyedAt"])
+        self._event("provider", "container.destroyed", container_id, {"state": "DESTROYED"})
