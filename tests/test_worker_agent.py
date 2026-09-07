@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 from worker_orchestrator.worker_agent import WorkerAgent
@@ -114,3 +117,27 @@ def test_worker_result_rejects_non_hash_and_missing_artifact() -> None:
             },
             {"artifactType": "MODEL_CANDIDATE"},
         )
+
+
+@pytest.mark.asyncio
+async def test_worker_forwards_stderr_in_bounded_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WORKER_IMAGE_TEMPLATE_IDS", "image-python-cpu")
+    agent = WorkerAgent()
+    requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"task": {}})
+
+    reader = asyncio.StreamReader()
+    for index in range(21):
+        reader.feed_data(f"container log {index}\n".encode())
+    reader.feed_eof()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        tail = await agent._forward_stderr(client, "task-1", "lease-1", reader)
+
+    assert [len(item["entries"]) for item in requests] == [20, 1]
+    assert all(item["leaseId"] == "lease-1" for item in requests)
+    assert tail.endswith("container log 20")

@@ -37,8 +37,92 @@ class SqliteStore:
                   payload_json TEXT NOT NULL,
                   created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS task_logs (
+                  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                  task_id TEXT NOT NULL,
+                  stream TEXT NOT NULL,
+                  message TEXT NOT NULL,
+                  created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_task_logs_task_sequence
+                  ON task_logs(task_id, sequence);
+                CREATE TABLE IF NOT EXISTS task_log_state (
+                  task_id TEXT PRIMARY KEY,
+                  truncated INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
+
+    def append_task_logs(
+        self,
+        *,
+        task_id: str,
+        entries: list[dict[str, str]],
+        upstream_service: str,
+        created_at: str,
+        max_lines: int = 500,
+    ) -> int:
+        """Persist a bounded log tail and publish one ordered invalidation event."""
+
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            last_sequence = 0
+            for entry in entries:
+                cursor = connection.execute(
+                    "INSERT INTO task_logs(task_id,stream,message,created_at) VALUES(?,?,?,?)",
+                    (task_id, entry["stream"], entry["message"], created_at),
+                )
+                last_sequence = int(cursor.lastrowid)
+            count = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM task_logs WHERE task_id=?", (task_id,)
+                ).fetchone()[0]
+            )
+            truncated = count > max_lines
+            if truncated:
+                connection.execute(
+                    "DELETE FROM task_logs WHERE task_id=? AND sequence NOT IN "
+                    "(SELECT sequence FROM task_logs WHERE task_id=? "
+                    "ORDER BY sequence DESC LIMIT ?)",
+                    (task_id, task_id, max_lines),
+                )
+                connection.execute(
+                    "INSERT INTO task_log_state(task_id,truncated) VALUES(?,1) "
+                    "ON CONFLICT(task_id) DO UPDATE SET truncated=1",
+                    (task_id,),
+                )
+            self._insert_event(
+                connection,
+                upstream_service,
+                "task.logs.appended",
+                task_id,
+                {"appended": len(entries), "lastSequence": last_sequence},
+                created_at,
+            )
+            return last_sequence
+
+    def task_logs(self, task_id: str) -> tuple[list[dict[str, Any]], bool]:
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT sequence,stream,message,created_at FROM task_logs "
+                "WHERE task_id=? ORDER BY sequence",
+                (task_id,),
+            ).fetchall()
+            state = connection.execute(
+                "SELECT truncated FROM task_log_state WHERE task_id=?", (task_id,)
+            ).fetchone()
+        return (
+            [
+                {
+                    "sequence": int(row["sequence"]),
+                    "stream": row["stream"],
+                    "message": row["message"],
+                    "createdAt": row["created_at"],
+                }
+                for row in rows
+            ],
+            bool(state and state["truncated"]),
+        )
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=15)
@@ -125,6 +209,74 @@ class SqliteStore:
                 event_payload,
                 created_at,
             )
+
+    def put_many_with_event_once(
+        self,
+        entities: list[tuple[str, str, dict[str, Any], str]],
+        *,
+        idempotency_namespace: str,
+        idempotency_key: str,
+        result_entity_id: str,
+        upstream_service: str,
+        event_type: str,
+        subject_id: str,
+        event_payload: dict[str, Any],
+        created_at: str,
+    ) -> bool:
+        return self.put_many_with_events_once(
+            entities,
+            idempotency_namespace=idempotency_namespace,
+            idempotency_key=idempotency_key,
+            result_entity_id=result_entity_id,
+            events=[
+                {
+                    "upstreamService": upstream_service,
+                    "eventType": event_type,
+                    "subjectId": subject_id,
+                    "payload": event_payload,
+                }
+            ],
+            created_at=created_at,
+        )
+
+    def put_many_with_events_once(
+        self,
+        entities: list[tuple[str, str, dict[str, Any], str]],
+        *,
+        idempotency_namespace: str,
+        idempotency_key: str,
+        result_entity_id: str,
+        events: list[dict[str, Any]],
+        created_at: str,
+    ) -> bool:
+        """Atomically apply state, ordered events, and a replay binding."""
+
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT task_id FROM idempotency "
+                "WHERE upstream_service=? AND idempotency_key=?",
+                (idempotency_namespace, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                return False
+            for entity_type, entity_id, payload, updated_at in entities:
+                self._upsert_entity(connection, entity_type, entity_id, payload, updated_at)
+            for event in events:
+                self._insert_event(
+                    connection,
+                    str(event["upstreamService"]),
+                    str(event["eventType"]),
+                    str(event["subjectId"]),
+                    dict(event.get("payload") or {}),
+                    created_at,
+                )
+            connection.execute(
+                "INSERT INTO idempotency(upstream_service,idempotency_key,task_id) "
+                "VALUES(?,?,?)",
+                (idempotency_namespace, idempotency_key, result_entity_id),
+            )
+            return True
 
     def create_task_once(
         self,

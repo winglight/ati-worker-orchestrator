@@ -59,6 +59,8 @@ class Task(Contract):
     lease_expires_at: datetime | None = Field(default=None, alias="leaseExpiresAt")
     result: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
+    logs: list[dict[str, Any]] = Field(default_factory=list)
+    logs_truncated: bool = Field(default=False, alias="logsTruncated")
     created_at: datetime = Field(alias="createdAt")
     updated_at: datetime = Field(alias="updatedAt")
 
@@ -92,6 +94,16 @@ class TaskCompletion(Contract):
 
 class TaskStart(Contract):
     lease_id: str = Field(alias="leaseId", min_length=1)
+
+
+class TaskLogEntry(Contract):
+    stream: str = Field(pattern="^(STDERR|SYSTEM)$")
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class TaskLogAppend(Contract):
+    lease_id: str = Field(alias="leaseId", min_length=1)
+    entries: list[TaskLogEntry] = Field(min_length=1, max_length=50)
 
 
 class WorkerHeartbeat(Contract):

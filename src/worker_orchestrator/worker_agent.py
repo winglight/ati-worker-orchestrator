@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import sys
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -154,6 +155,57 @@ class WorkerAgent:
         )
         response.raise_for_status()
 
+    async def _forward_stderr(
+        self,
+        client: httpx.AsyncClient,
+        task_id: str,
+        lease_id: str,
+        reader: asyncio.StreamReader,
+    ) -> str:
+        """Drain container stderr and persist small event-driven batches."""
+
+        pending: list[dict[str, str]] = []
+        tail: deque[str] = deque(maxlen=200)
+
+        async def flush() -> None:
+            if not pending:
+                return
+            entries = pending[:]
+            pending.clear()
+            try:
+                await self._retry_request(
+                    client,
+                    "POST",
+                    f"{self.base_url}/v1/tasks/{task_id}:append-logs",
+                    json={"leaseId": lease_id, "entries": entries},
+                )
+            except httpx.HTTPStatusError as error:
+                # Cancellation invalidates the lease before the container can
+                # finish draining its pipe. A conflict means the durable task
+                # is already terminal; do not retry or resurrect it.
+                if error.response.status_code != 409:
+                    raise
+
+        while True:
+            try:
+                raw = await asyncio.wait_for(reader.readline(), timeout=1.0)
+            except TimeoutError:
+                await flush()
+                continue
+            if not raw:
+                await flush()
+                return "\n".join(tail)[-8000:]
+            message = raw.decode(errors="replace").rstrip("\r\n")
+            if not message:
+                continue
+            # The API contract bounds an individual line. Preserve the useful
+            # tail without allowing one malformed process line to grow state.
+            message = message[-4000:]
+            tail.append(message)
+            pending.append({"stream": "STDERR", "message": message})
+            if len(pending) >= 20:
+                await flush()
+
     async def execute(self, client: httpx.AsyncClient, task: dict[str, Any]) -> None:
         task_id = str(task["taskId"])
         lease_id = str(task["leaseId"])
@@ -175,8 +227,14 @@ class WorkerAgent:
                 cwd=task_directory,
                 env=execution_environment,
             )
-            communicate = asyncio.create_task(process.communicate())
-            while not communicate.done():
+            assert process.stdout is not None
+            assert process.stderr is not None
+            stdout_read = asyncio.create_task(process.stdout.read())
+            stderr_forward = asyncio.create_task(
+                self._forward_stderr(client, task_id, lease_id, process.stderr)
+            )
+            process_wait = asyncio.create_task(process.wait())
+            while not process_wait.done():
                 await asyncio.sleep(min(self.poll_seconds, 2))
                 try:
                     current = await client.get(f"{self.base_url}/v1/tasks/{task_id}")
@@ -191,9 +249,12 @@ class WorkerAgent:
                 except TimeoutError:
                     process.kill()
                     await process.wait()
-                await communicate
+                await stdout_read
+                await stderr_forward
                 return
-            stdout, stderr = communicate.result()
+            await process_wait
+            stdout = await stdout_read
+            stderr_tail = await stderr_forward
             succeeded = process.returncode == 0
             result: dict[str, Any] = {}
             if succeeded:
@@ -204,7 +265,7 @@ class WorkerAgent:
                     )
                 except (json.JSONDecodeError, ValueError) as exc:
                     succeeded = False
-                    stderr += f"\ninvalid worker result: {exc}".encode()
+                    stderr_tail = f"{stderr_tail}\ninvalid worker result: {exc}".strip()
             await self._retry_request(
                 client,
                 "POST",
@@ -220,7 +281,7 @@ class WorkerAgent:
                     else {
                         "code": "WORKER_COMMAND_FAILED",
                         "exitCode": process.returncode,
-                        "stderr": stderr.decode(errors="replace")[-8000:],
+                        "stderr": stderr_tail[-8000:],
                     },
                 },
             )

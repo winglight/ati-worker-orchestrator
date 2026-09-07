@@ -43,11 +43,12 @@ algo-trader-intelligence/
   ati-worker-orchestrator/
   ati-shared-sdk/
   cloud/
-    packages/ati-worker-orchestrator  # pinned Git submodule checkout
 ```
 
-Cloud pins this repository as a real Git submodule at
-`packages/ati-worker-orchestrator`; it is not a symlink or a copied directory.
+Cloud uses this sibling checkout directly from `../ati-worker-orchestrator`
+and pins its expected commit in
+`cloud/config/repositories/ati-worker-orchestrator.lock.json`. Cloud must not
+contain another checkout, submodule, symlink, or source copy of this repository.
 The local Compose stack builds only a dependency image from
 `Dockerfile.local`, then mounts this repository read-only at runtime; current
 source is neither copied into the Cloud repository nor baked into that image.

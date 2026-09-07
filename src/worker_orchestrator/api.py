@@ -7,6 +7,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, 
 from .contracts import (
     ImageTemplateWrite,
     TaskCompletion,
+    TaskLogAppend,
     TaskSpec,
     TaskStart,
     TaskState,
@@ -83,23 +84,31 @@ async def create_task(
 @router.get("/tasks/{task_id}")
 async def get_task(task_id: str, request: Request) -> dict:
     try:
-        return {"task": service(request).get_task(task_id)}
+        return {"task": service(request).get_task_detail(task_id)}
     except (OrchestratorNotFound, OrchestratorConflict) as error:
         raise translate(error) from error
 
 
 @router.post("/tasks/{task_id}:cancel")
-async def cancel_task(task_id: str, request: Request) -> dict:
+async def cancel_task(
+    task_id: str,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
     try:
-        return {"task": await service(request).cancel_task(task_id)}
+        return {"task": await service(request).cancel_task(task_id, key(idempotency_key))}
     except (OrchestratorNotFound, OrchestratorConflict) as error:
         raise translate(error) from error
 
 
 @router.post("/tasks/{task_id}:retry")
-async def retry_task(task_id: str, request: Request) -> dict:
+async def retry_task(
+    task_id: str,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
     try:
-        return {"task": await service(request).retry_task(task_id)}
+        return {"task": await service(request).retry_task(task_id, key(idempotency_key))}
     except (OrchestratorNotFound, OrchestratorConflict) as error:
         raise translate(error) from error
 
@@ -116,6 +125,15 @@ async def complete_task(task_id: str, payload: TaskCompletion, request: Request)
 async def start_task(task_id: str, payload: TaskStart, request: Request) -> dict:
     try:
         return {"task": await service(request).start_task(task_id, payload)}
+    except (OrchestratorNotFound, OrchestratorConflict) as error:
+        raise translate(error) from error
+
+
+@router.post("/tasks/{task_id}:append-logs")
+async def append_task_logs(task_id: str, payload: TaskLogAppend, request: Request) -> dict:
+    try:
+        sequence = await service(request).append_task_logs(task_id, payload)
+        return {"appended": len(payload.entries), "lastSequence": sequence}
     except (OrchestratorNotFound, OrchestratorConflict) as error:
         raise translate(error) from error
 
@@ -150,9 +168,16 @@ async def register_worker(payload: WorkerRegistration, request: Request) -> dict
 
 
 @router.post("/workers/{worker_id}:drain")
-async def drain_worker(worker_id: str, request: Request) -> dict:
+async def drain_worker(
+    worker_id: str,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
     try:
-        return {"worker": await service(request).set_worker_state(worker_id, WorkerState.DRAINING)}
+        worker = await service(request).set_worker_state(
+            worker_id, WorkerState.DRAINING, key(idempotency_key)
+        )
+        return {"worker": worker}
     except OrchestratorNotFound as error:
         raise translate(error) from error
 
@@ -166,17 +191,31 @@ async def heartbeat_worker(worker_id: str, payload: WorkerHeartbeat, request: Re
 
 
 @router.post("/workers/{worker_id}:resume")
-async def resume_worker(worker_id: str, request: Request) -> dict:
+async def resume_worker(
+    worker_id: str,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
     try:
-        return {"worker": await service(request).set_worker_state(worker_id, WorkerState.ACTIVE)}
+        worker = await service(request).set_worker_state(
+            worker_id, WorkerState.ACTIVE, key(idempotency_key)
+        )
+        return {"worker": worker}
     except OrchestratorNotFound as error:
         raise translate(error) from error
 
 
 @router.post("/workers/{worker_id}:revoke")
-async def revoke_worker(worker_id: str, request: Request) -> dict:
+async def revoke_worker(
+    worker_id: str,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
     try:
-        return {"worker": await service(request).set_worker_state(worker_id, WorkerState.REVOKED)}
+        worker = await service(request).set_worker_state(
+            worker_id, WorkerState.REVOKED, key(idempotency_key)
+        )
+        return {"worker": worker}
     except OrchestratorNotFound as error:
         raise translate(error) from error
 
@@ -220,19 +259,42 @@ async def list_images(
 
 
 @router.post("/image-templates")
-async def create_image(payload: ImageTemplateWrite, request: Request) -> dict:
-    return {"imageTemplate": service(request).save_image(None, payload)}
+async def create_image(
+    payload: ImageTemplateWrite,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    return {
+        "imageTemplate": service(request).save_image(None, payload, key(idempotency_key))
+    }
 
 
 @router.patch("/image-templates/{image_id}")
-async def update_image(image_id: str, payload: ImageTemplateWrite, request: Request) -> dict:
-    return {"imageTemplate": service(request).save_image(image_id, payload)}
+async def update_image(
+    image_id: str,
+    payload: ImageTemplateWrite,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    return {
+        "imageTemplate": service(request).save_image(
+            image_id, payload, key(idempotency_key)
+        )
+    }
 
 
 @router.post("/image-templates/{image_id}:verify")
-async def verify_image(image_id: str, request: Request) -> dict:
+async def verify_image(
+    image_id: str,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
     try:
-        return {"imageTemplate": service(request).verify_image(image_id)}
+        return {
+            "imageTemplate": service(request).verify_image(
+                image_id, key(idempotency_key)
+            )
+        }
     except (OrchestratorNotFound, OrchestratorConflict) as error:
         raise translate(error) from error
 
@@ -288,25 +350,48 @@ async def reconcile_vast_containers(request: Request) -> dict:
 
 
 @router.post("/containers/{container_id}:start")
-async def start_container(container_id: str, request: Request) -> dict:
+async def start_container(
+    container_id: str,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    normalized_key = key(idempotency_key)
     try:
-        return {"container": await service(request).vast_manage(container_id, "running")}
+        return {
+            "container": await service(request).vast_manage(
+                container_id, "running", normalized_key
+            )
+        }
     except Exception as error:
         raise translate(error) from error
 
 
 @router.post("/containers/{container_id}:stop")
-async def stop_container(container_id: str, request: Request) -> dict:
+async def stop_container(
+    container_id: str,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    normalized_key = key(idempotency_key)
     try:
-        return {"container": await service(request).vast_manage(container_id, "stopped")}
+        return {
+            "container": await service(request).vast_manage(
+                container_id, "stopped", normalized_key
+            )
+        }
     except Exception as error:
         raise translate(error) from error
 
 
 @router.delete("/containers/{container_id}", status_code=204)
-async def destroy_container(container_id: str, request: Request) -> Response:
+async def destroy_container(
+    container_id: str,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> Response:
+    normalized_key = key(idempotency_key)
     try:
-        await service(request).vast_destroy(container_id)
+        await service(request).vast_destroy(container_id, normalized_key)
     except Exception as error:
         raise translate(error) from error
     return Response(status_code=204)
