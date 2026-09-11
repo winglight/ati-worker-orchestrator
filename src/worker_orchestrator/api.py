@@ -1,8 +1,24 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
+from contextlib import suppress
 from typing import Annotated
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, status
+from fastapi import (
+    APIRouter,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 
 from .contracts import (
     ImageTemplateWrite,
@@ -20,6 +36,7 @@ from .contracts import (
 from .service import OrchestratorConflict, OrchestratorNotFound, OrchestratorService
 
 router = APIRouter(prefix="/v1")
+LOGGER = logging.getLogger(__name__)
 
 
 def service(request: Request) -> OrchestratorService:
@@ -143,8 +160,48 @@ async def list_events(
     request: Request,
     after: int = Query(default=0, ge=0),
     upstream_service: str | None = Query(default=None, alias="upstreamService"),
+    worker_id: str | None = Query(default=None, alias="workerId"),
 ) -> dict:
-    return {"items": service(request).events(after, upstream_service)}
+    return {"items": service(request).events(after, upstream_service, worker_id)}
+
+
+@router.get("/events/stream")
+async def stream_events(
+    request: Request,
+    after: int = Query(default=0, ge=0),
+    upstream_service: str | None = Query(default=None, alias="upstreamService"),
+    worker_id: str | None = Query(default=None, alias="workerId"),
+) -> StreamingResponse:
+    """Push durable events to long-lived upstream subscribers."""
+
+    async def body():
+        cursor = after
+        while True:
+            try:
+                events = await service(request).wait_for_events(
+                    cursor,
+                    upstream_service,
+                    worker_id,
+                    timeout_seconds=20,
+                )
+            except asyncio.TimeoutError:
+                # Keep the already-open SSE connection alive without reading
+                # or refreshing task state.
+                yield ": keepalive\n\n"
+                continue
+            for event in events:
+                cursor = max(cursor, int(event["eventId"]))
+                yield (
+                    f"id: {event['eventId']}\n"
+                    f"event: {event['eventType']}\n"
+                    f"data: {json.dumps(event, separators=(',', ':'))}\n\n"
+                )
+
+    return StreamingResponse(
+        body(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/workers")
@@ -165,6 +222,118 @@ async def register_worker(payload: WorkerRegistration, request: Request) -> dict
         return {"worker": await service(request).register_worker(payload)}
     except (OrchestratorNotFound, OrchestratorConflict) as error:
         raise translate(error) from error
+
+
+@router.websocket("/workers/{worker_id}/stream")
+async def worker_stream(worker_id: str, websocket: WebSocket) -> None:
+    """Maintain one bidirectional worker control connection.
+
+    Registration, lease heartbeats, assignments, and cancellations all share
+    this connection.  The worker never needs to refresh task state over HTTP;
+    the event cursor makes reconnects replay-safe.
+    """
+
+    await websocket.accept()
+    orchestrator: OrchestratorService = websocket.app.state.orchestrator
+    send_lock = asyncio.Lock()
+
+    async def send(message: dict) -> None:
+        async with send_lock:
+            await websocket.send_json(message)
+
+    async def reject(code: str, detail: str) -> None:
+        with suppress(WebSocketDisconnect, RuntimeError):
+            await send({"type": "error", "code": code, "detail": detail})
+            await websocket.close(code=1008)
+
+    try:
+        registration_message = await websocket.receive_json()
+        if not isinstance(registration_message, dict):
+            await reject("invalid_registration", "registration_must_be_object")
+            return
+        if registration_message.get("type") != "register":
+            await reject("invalid_registration", "first_message_must_register")
+            return
+        registration = WorkerRegistration.model_validate(registration_message.get("worker"))
+        if registration.worker_id != worker_id:
+            await reject("worker_id_mismatch", "worker_id_mismatch")
+            return
+        try:
+            cursor = max(0, int(registration_message.get("afterEventId") or 0))
+            worker = await orchestrator.register_worker(registration)
+        except (OrchestratorNotFound, OrchestratorConflict) as error:
+            await reject("registration_rejected", str(error))
+            return
+
+        await send({
+            "type": "registered",
+            "worker": worker.model_dump(mode="json", by_alias=True),
+        })
+
+        async def send_events() -> None:
+            nonlocal cursor
+            while True:
+                events = await orchestrator.wait_for_events(cursor, None, worker_id)
+                for event in events:
+                    cursor = max(cursor, int(event["eventId"]))
+                    await send({"type": "event", "event": event})
+
+        async def receive_commands() -> None:
+            while True:
+                message = await websocket.receive_json()
+                if not isinstance(message, dict):
+                    await reject("invalid_message", "message_must_be_object")
+                    return
+                message_type = str(message.get("type") or "")
+                if message_type == "close":
+                    return
+                if message_type != "heartbeat":
+                    await reject("invalid_message", "unsupported_worker_message")
+                    return
+                heartbeat = WorkerHeartbeat.model_validate(
+                    {"runningTaskIds": message.get("runningTaskIds", [])}
+                )
+                try:
+                    await orchestrator.heartbeat_worker(worker_id, heartbeat)
+                except (OrchestratorNotFound, OrchestratorConflict) as error:
+                    await reject("heartbeat_rejected", str(error))
+                    return
+                # Heartbeats are lease-renewal frames, not a task/worker
+                # status read.  The acknowledgement carries no snapshot.
+                await send({"type": "heartbeat.ack"})
+
+        event_task = asyncio.create_task(send_events(), name=f"worker-events:{worker_id}")
+        receive_task = asyncio.create_task(
+            receive_commands(), name=f"worker-control:{worker_id}"
+        )
+        try:
+            done, pending = await asyncio.wait(
+                {event_task, receive_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                with suppress(asyncio.CancelledError):
+                    await task
+            for task in done:
+                task.result()
+        finally:
+            for task in (event_task, receive_task):
+                if not task.done():
+                    task.cancel()
+            for task in (event_task, receive_task):
+                with suppress(asyncio.CancelledError):
+                    await task
+    except WebSocketDisconnect:
+        return
+    except (ValidationError, TypeError, ValueError) as error:
+        await reject("invalid_message", str(error))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        LOGGER.exception("Worker control stream failed for %s", worker_id)
+        await reject("stream_failed", "worker_control_stream_failed")
 
 
 @router.post("/workers/{worker_id}:drain")

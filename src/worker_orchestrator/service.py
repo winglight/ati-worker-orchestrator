@@ -88,6 +88,48 @@ class OrchestratorService:
         self.vast = vast
         self.lease_seconds = max(15, int(lease_seconds))
         self._schedule_lock = asyncio.Lock()
+        self._event_condition = asyncio.Condition()
+        self._event_revision = 0
+        self.store.set_event_listener(self._on_store_events)
+
+    def _on_store_events(self, event_ids: list[int]) -> None:
+        """Wake event subscribers after the store commits an event batch."""
+
+        self._event_revision += len(event_ids)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._wake_event_subscribers())
+
+    async def _wake_event_subscribers(self) -> None:
+        async with self._event_condition:
+            self._event_condition.notify_all()
+
+    async def wait_for_events(
+        self,
+        after: int,
+        upstream_service: str | None,
+        worker_id: str | None = None,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Wait for a committed event, using storage notifications not polling."""
+
+        while True:
+            events = self.events(after, upstream_service, worker_id)
+            if events:
+                return events
+            observed_revision = self._event_revision
+            async with self._event_condition:
+                if self._event_revision != observed_revision:
+                    continue
+                if timeout_seconds is None:
+                    await self._event_condition.wait()
+                else:
+                    await asyncio.wait_for(
+                        self._event_condition.wait(), timeout=timeout_seconds
+                    )
 
     @staticmethod
     def _now() -> datetime:
@@ -671,7 +713,11 @@ class OrchestratorService:
                         upstream_service=task.spec.upstream_service,
                         event_type="task.assigned",
                         subject_id=task.task_id,
-                        event_payload={"workerId": worker.worker_id, "leaseId": lease_id},
+                        event_payload={
+                            "workerId": worker.worker_id,
+                            "leaseId": lease_id,
+                            "task": task.model_dump(mode="json", by_alias=True),
+                        },
                         created_at=now.isoformat(),
                     )
                     workers = [
@@ -858,7 +904,7 @@ class OrchestratorService:
             upstream_service=task.spec.upstream_service,
             event_type="task.cancelled",
             subject_id=task_id,
-            event_payload={"state": task.state},
+            event_payload={"state": task.state, "workerId": task.assigned_worker_id},
             created_at=now.isoformat(),
         )
         if not applied:
@@ -899,8 +945,53 @@ class OrchestratorService:
             return self.get_task(task_id)
         return (await self.schedule(task_id)) or task
 
-    def events(self, after: int, upstream_service: str | None) -> list[dict[str, Any]]:
-        return self.store.events(after, upstream_service)
+    def events(
+        self,
+        after: int,
+        upstream_service: str | None,
+        worker_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        filtered: list[dict[str, Any]] = []
+        scan_after = after
+        while True:
+            events = self.store.events(scan_after, upstream_service)
+            if not events:
+                break
+            scan_after = max(int(event["eventId"]) for event in events)
+            for event in events:
+                event_type = str(event.get("eventType") or "")
+                payload = event.get("payload")
+                if worker_id:
+                    target_worker = (
+                        payload.get("workerId")
+                        if isinstance(payload, dict)
+                        else None
+                    )
+                    if target_worker != worker_id or event_type not in {
+                        "task.assigned",
+                        "task.cancelled",
+                    }:
+                        continue
+                task = self.store.get("task", str(event.get("subjectId") or ""))
+                if isinstance(task, dict):
+                    # Events are the complete push-side replacement for task
+                    # reads. Include the bounded local log tail as part of the
+                    # snapshot so consumers never need to refresh
+                    # GET /tasks/{task_id} after task.logs.appended.
+                    task_snapshot = dict(task)
+                    logs, logs_truncated = self.store.task_logs(
+                        str(event.get("subjectId") or "")
+                    )
+                    task_snapshot["logs"] = logs
+                    task_snapshot["logsTruncated"] = logs_truncated
+                    event["task"] = task_snapshot
+                    spec = task_snapshot.get("spec")
+                    if isinstance(spec, dict):
+                        event["upstreamTaskRef"] = spec.get("upstreamTaskRef")
+                filtered.append(event)
+            if not worker_id or len(events) < 500:
+                break
+        return filtered
 
     def list_images(self) -> list[dict[str, Any]]:
         return self.store.list("image")

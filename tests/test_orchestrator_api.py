@@ -127,6 +127,26 @@ def test_health_and_internal_api_has_no_cloud_auth(tmp_path) -> None:
         assert client.post("/v1/tasks", json=task("job-1")).status_code == 428
 
 
+def test_worker_control_stream_carries_registration_and_heartbeat(tmp_path) -> None:
+    with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
+        with client.websocket_connect("/v1/workers/stream-worker/stream") as socket:
+            socket.send_json(
+                {
+                    "type": "register",
+                    "worker": worker("stream-worker"),
+                    "afterEventId": 0,
+                }
+            )
+            registered = socket.receive_json()
+            assert registered["type"] == "registered"
+            assert registered["worker"]["workerId"] == "stream-worker"
+
+            socket.send_json({"type": "heartbeat", "runningTaskIds": []})
+            heartbeat = socket.receive_json()
+            assert heartbeat["type"] == "heartbeat.ack"
+            assert "worker" not in heartbeat
+
+
 def test_operational_lists_are_paginated_inside_sqlite(tmp_path) -> None:
     with TestClient(create_app(database_path=str(tmp_path / "state.db"))) as client:
         for worker_id in ("local-1", "local-2", "local-3"):
@@ -261,9 +281,9 @@ def test_running_task_logs_are_lease_scoped_durable_and_bounded(tmp_path) -> Non
 
         detail = client.get(f"/v1/tasks/{task_id}").json()["task"]
         listed = client.get("/v1/tasks").json()["items"][0]
-        events = client.get(
-            "/v1/events", params={"upstreamService": "ml-research"}
-        ).json()["items"]
+    events = client.get(
+        "/v1/events", params={"upstreamService": "ml-research"}
+    ).json()["items"]
 
     assert len(detail["logs"]) == 500
     assert detail["logs"][0]["message"] == "line 10"
@@ -271,6 +291,11 @@ def test_running_task_logs_are_lease_scoped_durable_and_bounded(tmp_path) -> Non
     assert detail["logsTruncated"] is True
     assert listed["logs"] == []
     assert sum(event["eventType"] == "task.logs.appended" for event in events) == 11
+    log_event = next(
+        event for event in events if event["eventType"] == "task.logs.appended"
+    )
+    assert len(log_event["task"]["logs"]) == 500
+    assert log_event["task"]["logsTruncated"] is True
 
 
 @pytest.mark.asyncio

@@ -25,10 +25,13 @@ SQLite/WAL. Task creation binds its idempotency key and appends its event in one
 transaction; assignment/start/completion/cancellation persist their state and
 ordered event atomically. Every assignment receives a persisted `leaseId` and
 `leaseExpiresAt`. A container agent renews only the task IDs it is actually
-running; expired leases are requeued (within `maxAttempts`) or failed, their
-old completion callback is rejected, and the stale worker is held `OFFLINE`
-until it registers again. The same recovery runs once at orchestrator startup,
-so an agent/container restart cannot leave a task permanently `RUNNING`.
+running through the bidirectional `/v1/workers/{workerId}/stream` WebSocket;
+registration, lease heartbeats, assignments, and cancellations share that one
+long-lived connection. The agent never polls task lists or task detail. Expired
+leases are requeued (within `maxAttempts`) or failed, their old completion
+callback is rejected, and the stale worker is held `OFFLINE` until it connects
+again. The same recovery runs once at orchestrator startup, so an
+agent/container restart cannot leave a task permanently `RUNNING`.
 
 `ORCHESTRATOR_LEASE_SECONDS` controls the lease duration (default 90 seconds,
 minimum 15). It should remain comfortably above the worker heartbeat interval.
