@@ -7,7 +7,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-
 from worker_orchestrator.worker_agent import WorkerAgent
 
 
@@ -117,6 +116,44 @@ def test_worker_result_rejects_non_hash_and_missing_artifact() -> None:
             },
             {"artifactType": "MODEL_CANDIDATE"},
         )
+
+
+@pytest.mark.asyncio
+async def test_worker_cancellation_is_received_from_task_event() -> None:
+    agent = WorkerAgent.__new__(WorkerAgent)
+    agent._cancel_requested = set()
+    cancel_event = asyncio.Event()
+    agent._cancel_events = {"task-1": cancel_event}
+
+    await agent._handle_orchestrator_event(
+        {"eventType": "task.cancelled", "subjectId": "task-1"}
+    )
+
+    assert "task-1" in agent._cancel_requested
+    assert cancel_event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_worker_assignment_is_received_from_task_event() -> None:
+    agent = WorkerAgent.__new__(WorkerAgent)
+    agent._cancel_requested = set()
+    agent._scheduled_tasks = set()
+    agent.running = set()
+    agent.max_parallel = 1
+    agent.worker_id = "worker-1"
+    received: list[dict] = []
+    agent.spawn = lambda _client, task: received.append(task)  # type: ignore[method-assign]
+
+    task = {"taskId": "task-1", "spec": {"command": ["python", "job.py"]}}
+    await agent._handle_orchestrator_event(
+        {
+            "eventType": "task.assigned",
+            "payload": {"workerId": "worker-1", "task": task},
+        },
+        client=object(),  # type: ignore[arg-type]
+    )
+
+    assert received == [task]
 
 
 @pytest.mark.asyncio

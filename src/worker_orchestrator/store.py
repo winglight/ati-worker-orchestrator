@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -11,6 +12,7 @@ class SqliteStore:
     def __init__(self, path: str) -> None:
         self.path = path
         self._lock = RLock()
+        self._event_listener: Callable[[list[int]], None] | None = None
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             connection.executescript(
@@ -53,6 +55,15 @@ class SqliteStore:
                 """
             )
 
+    def set_event_listener(self, listener: Callable[[list[int]], None] | None) -> None:
+        """Install a best-effort notification hook for committed events."""
+
+        self._event_listener = listener
+
+    def _notify_events(self, event_ids: list[int]) -> None:
+        if self._event_listener is not None and event_ids:
+            self._event_listener(event_ids)
+
     def append_task_logs(
         self,
         *,
@@ -91,7 +102,7 @@ class SqliteStore:
                     "ON CONFLICT(task_id) DO UPDATE SET truncated=1",
                     (task_id,),
                 )
-            self._insert_event(
+            event_id = self._insert_event(
                 connection,
                 upstream_service,
                 "task.logs.appended",
@@ -99,7 +110,8 @@ class SqliteStore:
                 {"appended": len(entries), "lastSequence": last_sequence},
                 created_at,
             )
-            return last_sequence
+        self._notify_events([event_id])
+        return last_sequence
 
     def task_logs(self, task_id: str) -> tuple[list[dict[str, Any]], bool]:
         with self._lock, self._connect() as connection:
@@ -201,7 +213,7 @@ class SqliteStore:
                 self._upsert_entity(
                     connection, entity_type, entity_id, payload, updated_at
                 )
-            return self._insert_event(
+            event_id = self._insert_event(
                 connection,
                 upstream_service,
                 event_type,
@@ -209,6 +221,8 @@ class SqliteStore:
                 event_payload,
                 created_at,
             )
+        self._notify_events([event_id])
+        return event_id
 
     def put_many_with_event_once(
         self,
@@ -262,21 +276,23 @@ class SqliteStore:
                 return False
             for entity_type, entity_id, payload, updated_at in entities:
                 self._upsert_entity(connection, entity_type, entity_id, payload, updated_at)
+            event_ids: list[int] = []
             for event in events:
-                self._insert_event(
+                event_ids.append(self._insert_event(
                     connection,
                     str(event["upstreamService"]),
                     str(event["eventType"]),
                     str(event["subjectId"]),
                     dict(event.get("payload") or {}),
                     created_at,
-                )
+                ))
             connection.execute(
                 "INSERT INTO idempotency(upstream_service,idempotency_key,task_id) "
                 "VALUES(?,?,?)",
                 (idempotency_namespace, idempotency_key, result_entity_id),
             )
-            return True
+        self._notify_events(event_ids)
+        return True
 
     def create_task_once(
         self,
@@ -306,7 +322,7 @@ class SqliteStore:
                 "VALUES(?,?,?)",
                 (upstream_service, idempotency_key, task_id),
             )
-            self._insert_event(
+            event_id = self._insert_event(
                 connection,
                 upstream_service,
                 "task.created",
@@ -314,7 +330,8 @@ class SqliteStore:
                 {"state": "QUEUED"},
                 created_at,
             )
-            return task_id, True
+        self._notify_events([event_id])
+        return task_id, True
 
     def get(self, entity_type: str, entity_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as connection:
@@ -443,7 +460,7 @@ class SqliteStore:
         created_at: str,
     ) -> int:
         with self._lock, self._connect() as connection:
-            return self._insert_event(
+            event_id = self._insert_event(
                 connection,
                 upstream_service,
                 event_type,
@@ -451,6 +468,8 @@ class SqliteStore:
                 payload,
                 created_at,
             )
+        self._notify_events([event_id])
+        return event_id
 
     def events(self, after: int, upstream_service: str | None) -> list[dict[str, Any]]:
         clauses = ["event_id > ?"]

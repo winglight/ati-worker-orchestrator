@@ -1,18 +1,25 @@
-"""Pull-style worker agent for local, network, and provider-created containers."""
+"""Worker agent for local, network, and provider-created containers."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import socket
 import sys
 from collections import deque
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
+
+LOGGER = logging.getLogger(__name__)
 
 
 class WorkerAgent:
@@ -39,9 +46,15 @@ class WorkerAgent:
         if not self.image_template_ids:
             raise RuntimeError("worker_image_template_ids_required")
         self.max_parallel = int(os.environ.get("WORKER_MAX_PARALLEL_TASKS", "1"))
-        self.poll_seconds = float(os.environ.get("WORKER_POLL_SECONDS", "2"))
+        self.heartbeat_seconds = float(
+            os.environ.get("WORKER_HEARTBEAT_SECONDS", "30")
+        )
+        self.retry_seconds = float(os.environ.get("WORKER_RETRY_SECONDS", "2"))
         self.running: set[str] = set()
         self.execution_tasks: set[asyncio.Task[None]] = set()
+        self._scheduled_tasks: set[str] = set()
+        self._cancel_requested: set[str] = set()
+        self._cancel_events: dict[str, asyncio.Event] = {}
 
     @staticmethod
     def _task_directory(task_id: str) -> Path:
@@ -138,22 +151,173 @@ class WorkerAgent:
                 response.raise_for_status()
                 return response
             except (httpx.TransportError, httpx.TimeoutException):
-                await asyncio.sleep(self.poll_seconds)
+                await asyncio.sleep(self.retry_seconds)
 
     async def register(self, client: httpx.AsyncClient) -> None:
         response = await client.post(
             f"{self.base_url}/v1/workers",
-            json={
-                "workerId": self.worker_id,
-                "location": self.location,
-                "provider": os.environ.get("WORKER_PROVIDER", "self-managed"),
-                "capabilities": self.capabilities,
-                "imageTemplateIds": self.image_template_ids,
-                "maxParallelTasks": self.max_parallel,
-                "metadata": {"hostname": socket.gethostname(), "agentVersion": "0.1.0"},
-            },
+            json=self._registration_payload(),
         )
         response.raise_for_status()
+
+    def _registration_payload(self) -> dict[str, Any]:
+        return {
+            "workerId": self.worker_id,
+            "location": self.location,
+            "provider": os.environ.get("WORKER_PROVIDER", "self-managed"),
+            "capabilities": self.capabilities,
+            "imageTemplateIds": self.image_template_ids,
+            "maxParallelTasks": self.max_parallel,
+            "metadata": {
+                "hostname": socket.gethostname(),
+                "agentVersion": "0.2.0-ws-control",
+            },
+        }
+
+    def _worker_stream_url(self) -> str:
+        if self.base_url.startswith("https://"):
+            base_url = "wss://" + self.base_url[len("https://") :]
+        elif self.base_url.startswith("http://"):
+            base_url = "ws://" + self.base_url[len("http://") :]
+        else:
+            raise ValueError("orchestrator_url_must_use_http_scheme")
+        return f"{base_url}/v1/workers/{quote(self.worker_id, safe='')}/stream"
+
+    async def _handle_orchestrator_event(
+        self,
+        event: dict[str, Any],
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        event_type = str(event.get("eventType") or "")
+        payload = event.get("payload")
+        if event_type == "task.assigned":
+            task = payload.get("task") if isinstance(payload, dict) else None
+            current_task = event.get("task")
+            if (
+                isinstance(current_task, dict)
+                and str(current_task.get("state") or "") != "ASSIGNED"
+            ):
+                # Replayed assignment events carry the current durable task
+                # snapshot. Do not resurrect a task that has already started
+                # or reached a terminal state after a worker reconnect.
+                return
+            if (
+                client is not None
+                and isinstance(payload, dict)
+                and payload.get("workerId") == self.worker_id
+                and isinstance(task, dict)
+                and str(task.get("taskId") or "") not in self._cancel_requested
+            ):
+                self.spawn(client, task)
+            return
+        if event_type != "task.cancelled":
+            return
+        task_id = str(event.get("subjectId") or "").strip()
+        if not task_id:
+            return
+        self._cancel_requested.add(task_id)
+        cancel_event = self._cancel_events.get(task_id)
+        if cancel_event is not None:
+            cancel_event.set()
+
+    async def _consume_worker_stream(
+        self,
+        connection: Any,
+        stop_event: asyncio.Event,
+        client: httpx.AsyncClient,
+        cursor: int,
+    ) -> int:
+        await connection.send(
+            json.dumps(
+                {
+                    "type": "register",
+                    "worker": self._registration_payload(),
+                    "afterEventId": cursor,
+                },
+                separators=(",", ":"),
+            )
+        )
+        registration = json.loads(await connection.recv())
+        if not isinstance(registration, dict) or registration.get("type") != "registered":
+            raise RuntimeError("worker_stream_registration_failed")
+
+        async def send_heartbeats() -> None:
+            while not stop_event.is_set():
+                await connection.send(
+                    json.dumps(
+                        {
+                            "type": "heartbeat",
+                            "runningTaskIds": sorted(self.running),
+                        },
+                        separators=(",", ":"),
+                    )
+                )
+                try:
+                    await asyncio.wait_for(
+                        stop_event.wait(), timeout=self.heartbeat_seconds
+                    )
+                except TimeoutError:
+                    continue
+
+        heartbeat_task = asyncio.create_task(
+            send_heartbeats(), name="worker-orchestrator-heartbeat"
+        )
+        try:
+            while not stop_event.is_set():
+                message = json.loads(await connection.recv())
+                if not isinstance(message, dict):
+                    raise RuntimeError("worker_stream_message_must_be_object")
+                message_type = str(message.get("type") or "")
+                if message_type == "heartbeat.ack":
+                    continue
+                if message_type == "error":
+                    raise RuntimeError(str(message.get("detail") or "worker_stream_error"))
+                if message_type != "event":
+                    raise RuntimeError("worker_stream_unsupported_message")
+                event = message.get("event")
+                if not isinstance(event, dict):
+                    raise RuntimeError("worker_stream_event_must_be_object")
+                await self._handle_orchestrator_event(event, client)
+                cursor = max(cursor, int(event.get("eventId") or 0))
+        finally:
+            heartbeat_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat_task
+        return cursor
+
+    async def _subscribe_orchestrator_events(
+        self,
+        stop_event: asyncio.Event,
+        client: httpx.AsyncClient,
+    ) -> None:
+        """Keep one bidirectional stream for worker control and lease renewal."""
+
+        cursor = 0
+        while not stop_event.is_set():
+            try:
+                async with connect(
+                    self._worker_stream_url(),
+                    open_timeout=10,
+                    ping_interval=20,
+                    ping_timeout=20,
+                ) as connection:
+                    cursor = await self._consume_worker_stream(
+                        connection, stop_event, client, cursor
+                    )
+            except asyncio.CancelledError:
+                raise
+            except (
+                ConnectionClosed,
+                OSError,
+                RuntimeError,
+                ValueError,
+                json.JSONDecodeError,
+            ) as exc:
+                LOGGER.warning("Worker Orchestrator control stream failed: %s", exc)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+            except TimeoutError:
+                continue
 
     async def _forward_stderr(
         self,
@@ -212,8 +376,11 @@ class WorkerAgent:
         command = self._resolved_command(task["spec"]["command"])
         task_directory = self._task_directory(task_id)
         execution_environment = self._execution_environment(task, task_directory)
+        cancel_event = self._cancel_events.setdefault(task_id, asyncio.Event())
         self.running.add(task_id)
         try:
+            if task_id in self._cancel_requested or cancel_event.is_set():
+                return
             await self._retry_request(
                 client,
                 "POST",
@@ -233,16 +400,24 @@ class WorkerAgent:
             stderr_forward = asyncio.create_task(
                 self._forward_stderr(client, task_id, lease_id, process.stderr)
             )
+            if task_id in self._cancel_requested or cancel_event.is_set():
+                process.terminate()
+                await process.wait()
+                await stdout_read
+                await stderr_forward
+                return
             process_wait = asyncio.create_task(process.wait())
-            while not process_wait.done():
-                await asyncio.sleep(min(self.poll_seconds, 2))
-                try:
-                    current = await client.get(f"{self.base_url}/v1/tasks/{task_id}")
-                    current.raise_for_status()
-                except (httpx.TransportError, httpx.TimeoutException):
-                    continue
-                if current.json()["task"]["state"] != "CANCELLED":
-                    continue
+            cancel_wait = asyncio.create_task(cancel_event.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {process_wait, cancel_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                cancel_wait.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cancel_wait
+            if cancel_wait in done and not process_wait.done():
                 process.terminate()
                 try:
                     await asyncio.wait_for(process.wait(), timeout=5)
@@ -255,6 +430,8 @@ class WorkerAgent:
             await process_wait
             stdout = await stdout_read
             stderr_tail = await stderr_forward
+            if cancel_event.is_set():
+                return
             succeeded = process.returncode == 0
             result: dict[str, Any] = {}
             if succeeded:
@@ -287,8 +464,20 @@ class WorkerAgent:
             )
         finally:
             self.running.discard(task_id)
+            self._scheduled_tasks.discard(task_id)
+            self._cancel_events.pop(task_id, None)
+            self._cancel_requested.discard(task_id)
 
     def spawn(self, client: httpx.AsyncClient, task: dict[str, Any]) -> None:
+        task_id = str(task.get("taskId") or "").strip()
+        if (
+            not task_id
+            or task_id in self._scheduled_tasks
+            or task_id in self.running
+            or len(self._scheduled_tasks) >= self.max_parallel
+        ):
+            return
+        self._scheduled_tasks.add(task_id)
         execution = asyncio.create_task(self.execute(client, task))
         self.execution_tasks.add(execution)
         execution.add_done_callback(self._execution_finished)
@@ -305,31 +494,18 @@ class WorkerAgent:
     async def run(self) -> None:
         self._require_isolated_runtime()
         async with httpx.AsyncClient(timeout=30) as client:
-            registered = False
-            while True:
-                try:
-                    if not registered:
-                        await self.register(client)
-                        registered = True
-                    heartbeat = await client.post(
-                        f"{self.base_url}/v1/workers/{self.worker_id}:heartbeat",
-                        json={"runningTaskIds": sorted(self.running)},
-                    )
-                    if heartbeat.status_code == 404:
-                        registered = False
-                        continue
-                    heartbeat.raise_for_status()
-                    response = await client.get(
-                        f"{self.base_url}/v1/tasks",
-                        params=[("workerId", self.worker_id), ("state", "ASSIGNED")],
-                    )
-                    response.raise_for_status()
-                    available = max(0, self.max_parallel - len(self.running))
-                    for task in response.json().get("items", [])[:available]:
-                        self.spawn(client, task)
-                except (httpx.TransportError, httpx.TimeoutException, httpx.HTTPStatusError):
-                    registered = False
-                await asyncio.sleep(self.poll_seconds)
+            stop_event = asyncio.Event()
+            event_subscription = asyncio.create_task(
+                self._subscribe_orchestrator_events(stop_event, client),
+                name="worker-orchestrator-events",
+            )
+            try:
+                await event_subscription
+            finally:
+                stop_event.set()
+                event_subscription.cancel()
+                with suppress(asyncio.CancelledError):
+                    await event_subscription
 
 
 def main() -> None:
