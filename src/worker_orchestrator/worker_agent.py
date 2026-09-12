@@ -55,6 +55,7 @@ class WorkerAgent:
         self._scheduled_tasks: set[str] = set()
         self._cancel_requested: set[str] = set()
         self._cancel_events: dict[str, asyncio.Event] = {}
+        self._event_cursor = 0
 
     @staticmethod
     def _task_directory(task_id: str) -> Path:
@@ -191,7 +192,6 @@ class WorkerAgent:
         event_type = str(event.get("eventType") or "")
         payload = event.get("payload")
         if event_type == "task.assigned":
-            task = payload.get("task") if isinstance(payload, dict) else None
             current_task = event.get("task")
             if (
                 isinstance(current_task, dict)
@@ -201,11 +201,27 @@ class WorkerAgent:
                 # snapshot. Do not resurrect a task that has already started
                 # or reached a terminal state after a worker reconnect.
                 return
+            # The event payload is immutable history and may contain an expired
+            # lease after reconnect. wait_for_events attaches the current
+            # durable task snapshot at the top level; always prefer it so the
+            # worker starts the currently assigned attempt rather than replaying
+            # a stale lease and silently losing the newer assignment event.
+            task = (
+                current_task
+                if isinstance(current_task, dict)
+                else payload.get("task") if isinstance(payload, dict) else None
+            )
+            assigned_worker_id = (
+                str(task.get("assignedWorkerId") or "")
+                if isinstance(task, dict)
+                else ""
+            )
             if (
                 client is not None
                 and isinstance(payload, dict)
                 and payload.get("workerId") == self.worker_id
                 and isinstance(task, dict)
+                and (not assigned_worker_id or assigned_worker_id == self.worker_id)
                 and str(task.get("taskId") or "") not in self._cancel_requested
             ):
                 self.spawn(client, task)
@@ -240,6 +256,8 @@ class WorkerAgent:
         registration = json.loads(await connection.recv())
         if not isinstance(registration, dict) or registration.get("type") != "registered":
             raise RuntimeError("worker_stream_registration_failed")
+        cursor = max(cursor, int(registration.get("eventCursor") or 0))
+        self._event_cursor = cursor
 
         async def send_heartbeats() -> None:
             while not stop_event.is_set():
@@ -279,6 +297,10 @@ class WorkerAgent:
                     raise RuntimeError("worker_stream_event_must_be_object")
                 await self._handle_orchestrator_event(event, client)
                 cursor = max(cursor, int(event.get("eventId") or 0))
+                # Persist progress on the agent before awaiting another frame.
+                # If the socket drops, the caller must not restart from zero and
+                # replay the full durable history again.
+                self._event_cursor = cursor
         finally:
             heartbeat_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -292,7 +314,6 @@ class WorkerAgent:
     ) -> None:
         """Keep one bidirectional stream for worker control and lease renewal."""
 
-        cursor = 0
         while not stop_event.is_set():
             try:
                 async with connect(
@@ -301,8 +322,8 @@ class WorkerAgent:
                     ping_interval=20,
                     ping_timeout=20,
                 ) as connection:
-                    cursor = await self._consume_worker_stream(
-                        connection, stop_event, client, cursor
+                    await self._consume_worker_stream(
+                        connection, stop_event, client, self._event_cursor
                     )
             except asyncio.CancelledError:
                 raise
@@ -487,9 +508,14 @@ class WorkerAgent:
         if execution.cancelled():
             return
         try:
-            execution.exception()
+            error = execution.exception()
         except asyncio.CancelledError:
             return
+        if error is not None:
+            LOGGER.error(
+                "Worker task execution failed before completion could be published",
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
     async def run(self) -> None:
         self._require_isolated_runtime()

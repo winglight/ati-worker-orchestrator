@@ -325,16 +325,54 @@ class OrchestratorService:
         if raw is None:
             raise OrchestratorNotFound("worker_not_found")
         worker = Worker.model_validate(raw)
-        assigned = {
-            task.task_id
+        worker_tasks = [
+            task
             for task in self.list_tasks()
             if task.assigned_worker_id == worker_id
             and task.state in {TaskState.ASSIGNED, TaskState.RUNNING}
-        }
+        ]
+        assigned = {task.task_id for task in worker_tasks}
         reported = set(payload.running_task_ids)
         if not reported.issubset(assigned):
             raise OrchestratorConflict("heartbeat_contains_unassigned_task")
         now = self._now()
+        # A RUNNING task absent from the worker heartbeat cannot still have a
+        # live child process in this agent. This happens after an agent/container
+        # restart: waiting for the old lease to expire leaves a phantom task
+        # occupying the only compatible worker slot. Reconcile it immediately.
+        for task in worker_tasks:
+            if task.state is not TaskState.RUNNING or task.task_id in reported:
+                continue
+            can_retry = task.attempt < task.spec.max_attempts
+            recovered = task.model_copy(
+                update={
+                    "state": TaskState.QUEUED if can_retry else TaskState.FAILED,
+                    "assigned_worker_id": None,
+                    "lease_id": None,
+                    "lease_expires_at": None,
+                    "error": None
+                    if can_retry
+                    else {"code": "WORKER_PROCESS_LOST", "retryable": False},
+                    "updated_at": now,
+                }
+            )
+            self.store.put(
+                "task",
+                task.task_id,
+                recovered.model_dump(mode="json", by_alias=True),
+                now.isoformat(),
+            )
+            self._event(
+                task.spec.upstream_service,
+                "task.requeued" if can_retry else "task.failed",
+                task.task_id,
+                {
+                    "reason": "WORKER_PROCESS_LOST",
+                    "previousWorkerId": worker_id,
+                    "previousLeaseId": task.lease_id,
+                },
+            )
+            assigned.discard(task.task_id)
         for task_id in reported:
             task = self.get_task(task_id)
             renewed = task.model_copy(
