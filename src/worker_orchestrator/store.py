@@ -493,3 +493,12 @@ class SqliteStore:
             }
             for row in rows
         ]
+
+    def latest_event_id(self) -> int:
+        """Return the durable event high-water mark without replaying history."""
+
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT COALESCE(MAX(event_id), 0) AS event_id FROM events"
+            ).fetchone()
+        return int(row["event_id"] if row is not None else 0)

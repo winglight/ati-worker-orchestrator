@@ -140,6 +140,7 @@ def test_worker_control_stream_carries_registration_and_heartbeat(tmp_path) -> N
             registered = socket.receive_json()
             assert registered["type"] == "registered"
             assert registered["worker"]["workerId"] == "stream-worker"
+            assert isinstance(registered["eventCursor"], int)
 
             socket.send_json({"type": "heartbeat", "runningTaskIds": []})
             heartbeat = socket.receive_json()
@@ -941,6 +942,56 @@ def test_heartbeat_renews_only_reported_container_tasks(tmp_path) -> None:
     assert datetime.fromisoformat(untouched["leaseExpiresAt"]) < datetime.fromisoformat(
         renewed["leaseExpiresAt"]
     )
+
+
+def test_heartbeat_immediately_recovers_unreported_running_task(tmp_path) -> None:
+    app = create_app(database_path=str(tmp_path / "state.db"), lease_seconds=90)
+    with TestClient(app) as client:
+        client.post("/v1/workers", json=worker("local-1"))
+        original = client.post(
+            "/v1/tasks",
+            json=task("lost-process", max_attempts=2),
+            headers={"Idempotency-Key": "lost-process"},
+        ).json()["task"]
+        client.post(
+            f"/v1/tasks/{original['taskId']}:start",
+            json={"leaseId": original["leaseId"]},
+        )
+
+        heartbeat = client.post(
+            "/v1/workers/local-1:heartbeat",
+            json={"runningTaskIds": []},
+        )
+        recovered = client.get(f"/v1/tasks/{original['taskId']}").json()["task"]
+
+    assert heartbeat.status_code == 200
+    assert recovered["state"] == "ASSIGNED"
+    assert recovered["attempt"] == 2
+    assert recovered["leaseId"] != original["leaseId"]
+
+
+def test_heartbeat_fails_lost_process_after_last_attempt(tmp_path) -> None:
+    app = create_app(database_path=str(tmp_path / "state.db"), lease_seconds=90)
+    with TestClient(app) as client:
+        client.post("/v1/workers", json=worker("local-1"))
+        original = client.post(
+            "/v1/tasks",
+            json=task("lost-process", max_attempts=1),
+            headers={"Idempotency-Key": "lost-process"},
+        ).json()["task"]
+        client.post(
+            f"/v1/tasks/{original['taskId']}:start",
+            json={"leaseId": original["leaseId"]},
+        )
+
+        client.post(
+            "/v1/workers/local-1:heartbeat",
+            json={"runningTaskIds": []},
+        )
+        failed = client.get(f"/v1/tasks/{original['taskId']}").json()["task"]
+
+    assert failed["state"] == "FAILED"
+    assert failed["error"] == {"code": "WORKER_PROCESS_LOST", "retryable": False}
 
 
 def test_expired_lease_survives_restart_and_waits_for_worker_reregistration(tmp_path) -> None:

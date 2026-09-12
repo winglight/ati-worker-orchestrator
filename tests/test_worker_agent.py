@@ -157,6 +157,87 @@ async def test_worker_assignment_is_received_from_task_event() -> None:
 
 
 @pytest.mark.asyncio
+async def test_replayed_assignment_uses_current_task_lease() -> None:
+    agent = WorkerAgent.__new__(WorkerAgent)
+    agent._cancel_requested = set()
+    agent._scheduled_tasks = set()
+    agent.running = set()
+    agent.max_parallel = 1
+    agent.worker_id = "worker-1"
+    received: list[dict] = []
+    agent.spawn = lambda _client, task: received.append(task)  # type: ignore[method-assign]
+
+    historical_task = {
+        "taskId": "task-1",
+        "state": "ASSIGNED",
+        "assignedWorkerId": "worker-1",
+        "leaseId": "expired-lease",
+        "spec": {"command": ["python", "job.py"]},
+    }
+    current_task = {
+        **historical_task,
+        "leaseId": "current-lease",
+    }
+    await agent._handle_orchestrator_event(
+        {
+            "eventType": "task.assigned",
+            "payload": {"workerId": "worker-1", "task": historical_task},
+            "task": current_task,
+        },
+        client=object(),  # type: ignore[arg-type]
+    )
+
+    assert received == [current_task]
+
+
+@pytest.mark.asyncio
+async def test_worker_stream_preserves_cursor_when_connection_drops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WORKER_IMAGE_TEMPLATE_IDS", "image-python-cpu")
+    agent = WorkerAgent()
+    received: list[dict] = []
+    agent._handle_orchestrator_event = (  # type: ignore[method-assign]
+        lambda event, _client: _record_event(received, event)
+    )
+
+    class Connection:
+        def __init__(self) -> None:
+            self.messages = iter(
+                [
+                    json.dumps({"type": "registered", "eventCursor": 40}),
+                    json.dumps(
+                        {
+                            "type": "event",
+                            "event": {"eventId": 41, "eventType": "task.cancelled"},
+                        }
+                    ),
+                ]
+            )
+
+        async def send(self, _message: str) -> None:
+            return None
+
+        async def recv(self) -> str:
+            try:
+                return next(self.messages)
+            except StopIteration as error:
+                raise RuntimeError("connection dropped") from error
+
+    with pytest.raises(RuntimeError, match="connection dropped"):
+        await agent._consume_worker_stream(
+            Connection(), asyncio.Event(), object(), 0  # type: ignore[arg-type]
+        )
+
+    assert received == [{"eventId": 41, "eventType": "task.cancelled"}]
+    assert agent._event_cursor == 41
+
+
+async def _record_event(received: list[dict], event: dict) -> None:
+    received.append(event)
+
+
+@pytest.mark.asyncio
 async def test_worker_forwards_stderr_in_bounded_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

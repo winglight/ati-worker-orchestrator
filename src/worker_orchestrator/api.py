@@ -259,16 +259,56 @@ async def worker_stream(worker_id: str, websocket: WebSocket) -> None:
             await reject("worker_id_mismatch", "worker_id_mismatch")
             return
         try:
-            cursor = max(0, int(registration_message.get("afterEventId") or 0))
+            requested_cursor = max(
+                0, int(registration_message.get("afterEventId") or 0)
+            )
             worker = await orchestrator.register_worker(registration)
         except (OrchestratorNotFound, OrchestratorConflict) as error:
             await reject("registration_rejected", str(error))
             return
 
-        await send({
-            "type": "registered",
-            "worker": worker.model_dump(mode="json", by_alias=True),
-        })
+        recovery_tasks = []
+        if requested_cursor == 0:
+            # A fresh worker process has no useful replay cursor. Replaying the
+            # entire durable event history can monopolize the API event loop and
+            # make the WebSocket fail its own keepalive. Fast-forward to the
+            # current high-water mark and explicitly deliver the authoritative
+            # assignments that still belong to this worker.
+            cursor = orchestrator.store.latest_event_id()
+            recovery_tasks = orchestrator.list_tasks(
+                worker_id=worker_id,
+                states={TaskState.ASSIGNED},
+            )
+        else:
+            cursor = requested_cursor
+
+        await send(
+            {
+                "type": "registered",
+                "worker": worker.model_dump(mode="json", by_alias=True),
+                "eventCursor": cursor,
+            }
+        )
+        for task in recovery_tasks:
+            task_snapshot = task.model_dump(mode="json", by_alias=True)
+            await send(
+                {
+                    "type": "event",
+                    "event": {
+                        "eventId": cursor,
+                        "upstreamService": task.spec.upstream_service,
+                        "upstreamTaskRef": task.spec.upstream_task_ref,
+                        "eventType": "task.assigned",
+                        "subjectId": task.task_id,
+                        "payload": {
+                            "workerId": worker_id,
+                            "leaseId": task.lease_id,
+                            "task": task_snapshot,
+                        },
+                        "task": task_snapshot,
+                    },
+                }
+            )
 
         async def send_events() -> None:
             nonlocal cursor
