@@ -184,7 +184,7 @@ async def stream_events(
                     worker_id,
                     timeout_seconds=20,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 # Keep the already-open SSE connection alive without reading
                 # or refreshing task state.
                 yield ": keepalive\n\n"
