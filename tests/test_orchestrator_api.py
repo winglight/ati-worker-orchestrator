@@ -5,7 +5,6 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-
 from worker_orchestrator.application import create_app
 from worker_orchestrator.contracts import TaskSpec
 
