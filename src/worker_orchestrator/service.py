@@ -638,6 +638,14 @@ class OrchestratorService:
             and worker.running_tasks < worker.max_parallel_tasks
             and task.spec.image_template_id in worker.image_template_ids
             and task.spec.required_capabilities.issubset(worker.capabilities)
+            and (
+                task.spec.allowed_locations is None
+                or worker.location in task.spec.allowed_locations
+            )
+            and (
+                task.spec.allowed_worker_ids is None
+                or worker.worker_id in task.spec.allowed_worker_ids
+            )
         )
 
     def _worker_rank(self, worker: Worker, task: Task) -> tuple[int, int, str]:

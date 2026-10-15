@@ -36,6 +36,12 @@ from .contracts import (
 from .service import OrchestratorConflict, OrchestratorNotFound, OrchestratorService
 
 router = APIRouter(prefix="/v1")
+
+
+@router.get('/capabilities')
+async def capabilities() -> dict:
+    return {'schemaVersion': 'worker-execution-capabilities.v1',
+            'taskConstraints': {'allowedLocations': True, 'allowedWorkerIds': True}}
 LOGGER = logging.getLogger(__name__)
 
 
