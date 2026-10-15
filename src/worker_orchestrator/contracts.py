@@ -42,6 +42,12 @@ class TaskSpec(Contract):
     output_contract: dict[str, Any] = Field(default_factory=dict, alias="outputContract")
     required_capabilities: set[str] = Field(default_factory=set, alias="requiredCapabilities")
     preferred_locations: list[Location] = Field(default_factory=list, alias="preferredLocations")
+    allowed_locations: list[Location] | None = Field(
+        default=None, min_length=1, alias="allowedLocations"
+    )
+    allowed_worker_ids: set[str] | None = Field(
+        default=None, min_length=1, alias="allowedWorkerIds"
+    )
     image_template_id: str = Field(alias="imageTemplateId", min_length=1, max_length=191)
     command: list[str] = Field(min_length=1)
     environment_refs: list[str] = Field(default_factory=list, alias="environmentRefs")
