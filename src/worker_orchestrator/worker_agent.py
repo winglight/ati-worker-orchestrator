@@ -67,6 +67,11 @@ class WorkerAgent:
         )
         self.retry_seconds = float(os.environ.get("WORKER_RETRY_SECONDS", "2"))
         self.running: set[str] = set()
+        # Heartbeat snapshots and task transitions use different transports.
+        # Keep a snapshot stable until its server acknowledgement, otherwise an
+        # empty heartbeat sent just before :start can revoke the new lease.
+        self._lease_transition = asyncio.Lock()
+        self._heartbeat_ack = asyncio.Event()
         self.execution_tasks: set[asyncio.Task[None]] = set()
         self._scheduled_tasks: set[str] = set()
         self._cancel_requested: set[str] = set()
@@ -283,15 +288,18 @@ class WorkerAgent:
 
         async def send_heartbeats() -> None:
             while not stop_event.is_set():
-                await connection.send(
-                    json.dumps(
-                        {
-                            "type": "heartbeat",
-                            "runningTaskIds": sorted(self.running),
-                        },
-                        separators=(",", ":"),
+                async with self._lease_transition:
+                    self._heartbeat_ack.clear()
+                    await connection.send(
+                        json.dumps(
+                            {
+                                "type": "heartbeat",
+                                "runningTaskIds": sorted(self.running),
+                            },
+                            separators=(",", ":"),
+                        )
                     )
-                )
+                    await self._heartbeat_ack.wait()
                 try:
                     await asyncio.wait_for(
                         stop_event.wait(), timeout=self.heartbeat_seconds
@@ -309,6 +317,7 @@ class WorkerAgent:
                     raise RuntimeError("worker_stream_message_must_be_object")
                 message_type = str(message.get("type") or "")
                 if message_type == "heartbeat.ack":
+                    self._heartbeat_ack.set()
                     continue
                 if message_type == "error":
                     raise RuntimeError(str(message.get("detail") or "worker_stream_error"))
@@ -423,16 +432,17 @@ class WorkerAgent:
         task_directory = self._task_directory(task_id)
         execution_environment = self._execution_environment(task, task_directory)
         cancel_event = self._cancel_events.setdefault(task_id, asyncio.Event())
-        self.running.add(task_id)
         try:
             if task_id in self._cancel_requested or cancel_event.is_set():
                 return
-            await self._retry_request(
-                client,
-                "POST",
-                f"{self.api_url}/tasks/{task_id}:start",
-                json={"leaseId": lease_id},
-            )
+            async with self._lease_transition:
+                self.running.add(task_id)
+                await self._retry_request(
+                    client,
+                    "POST",
+                    f"{self.api_url}/tasks/{task_id}:start",
+                    json={"leaseId": lease_id},
+                )
             process = await asyncio.create_subprocess_exec(
                 *command,
                 stdout=asyncio.subprocess.PIPE,
@@ -489,27 +499,30 @@ class WorkerAgent:
                 except (json.JSONDecodeError, ValueError) as exc:
                     succeeded = False
                     stderr_tail = f"{stderr_tail}\ninvalid worker result: {exc}".strip()
-            await self._retry_request(
-                client,
-                "POST",
-                f"{self.api_url}/tasks/{task_id}:complete",
-                json={
-                    "leaseId": lease_id,
-                    "succeeded": succeeded,
-                    "outputArtifacts": result.get("outputArtifacts", []),
-                    "metrics": result.get("metrics", {}),
-                    "actualCredits": result.get("actualCredits", "0.000000"),
-                    "error": None
-                    if succeeded
-                    else {
-                        "code": "WORKER_COMMAND_FAILED",
-                        "exitCode": process.returncode,
-                        "stderr": stderr_tail[-8000:],
+            async with self._lease_transition:
+                await self._retry_request(
+                    client,
+                    "POST",
+                    f"{self.api_url}/tasks/{task_id}:complete",
+                    json={
+                        "leaseId": lease_id,
+                        "succeeded": succeeded,
+                        "outputArtifacts": result.get("outputArtifacts", []),
+                        "metrics": result.get("metrics", {}),
+                        "actualCredits": result.get("actualCredits", "0.000000"),
+                        "error": None
+                        if succeeded
+                        else {
+                            "code": "WORKER_COMMAND_FAILED",
+                            "exitCode": process.returncode,
+                            "stderr": stderr_tail[-8000:],
+                        },
                     },
-                },
-            )
+                )
+                self.running.discard(task_id)
         finally:
-            self.running.discard(task_id)
+            async with self._lease_transition:
+                self.running.discard(task_id)
             self._scheduled_tasks.discard(task_id)
             self._cancel_events.pop(task_id, None)
             self._cancel_requested.discard(task_id)
