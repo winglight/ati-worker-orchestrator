@@ -48,6 +48,7 @@ class TaskSpec(Contract):
     allowed_worker_ids: set[str] | None = Field(
         default=None, min_length=1, alias="allowedWorkerIds"
     )
+    execution_scope: dict[str, str] | None = Field(default=None, alias="executionScope")
     image_template_id: str = Field(alias="imageTemplateId", min_length=1, max_length=191)
     command: list[str] = Field(min_length=1)
     environment_refs: list[str] = Field(default_factory=list, alias="environmentRefs")

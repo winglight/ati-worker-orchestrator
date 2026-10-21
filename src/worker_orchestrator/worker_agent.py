@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import inspect
 import logging
 import os
 import re
@@ -27,7 +28,22 @@ class WorkerAgent:
         self.base_url = os.environ.get(
             "ORCHESTRATOR_URL", "http://ati-worker-orchestrator:8120"
         ).rstrip("/")
+        self.cloud_mode = bool(os.environ.get("WORKER_CLOUD_GATEWAY_URL"))
+        self.cloud_token = ""
+        if self.cloud_mode:
+            from .installation import load_installation
+            installation = load_installation(os.environ["WORKER_INSTALLATION_FILE"])
+            self.base_url = os.environ["WORKER_CLOUD_GATEWAY_URL"].rstrip("/")
+            if not self.base_url.startswith("https://") and not self.base_url.startswith("http://localhost:") and not self.base_url.startswith("http://127.0.0.1:"):
+                raise RuntimeError("cloud_worker_requires_tls")
+            self.cloud_token = installation["credential"]
+            os.environ["WORKER_ID"] = installation["worker"]["workerId"]
+            os.environ["WORKER_CAPABILITIES"] = ",".join(installation["worker"]["capabilities"])
+            os.environ["WORKER_IMAGE_TEMPLATE_IDS"] = ",".join(installation["worker"]["imageTemplateIds"])
+            os.environ["WORKER_MAX_PARALLEL_TASKS"] = str(installation["worker"]["maxParallelTasks"])
         self.worker_id = os.environ.get("WORKER_ID", f"worker-{socket.gethostname()}")
+        self.api_url = (self.base_url + "/cloud/ml-workers/" + quote(self.worker_id, safe="")
+                        if self.cloud_mode else self.base_url + "/v1")
         self.location = os.environ.get("WORKER_LOCATION", "LOCAL")
         self.capabilities = sorted(
             {
@@ -56,6 +72,9 @@ class WorkerAgent:
         self._cancel_requested: set[str] = set()
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._event_cursor = 0
+        self._demand_execution_task = None
+        self._demand_idle_deadline = None
+        self._execution_connected = asyncio.Event()
 
     @staticmethod
     def _task_directory(task_id: str) -> Path:
@@ -171,7 +190,7 @@ class WorkerAgent:
             "maxParallelTasks": self.max_parallel,
             "metadata": {
                 "hostname": socket.gethostname(),
-                "agentVersion": "0.2.0-ws-control",
+                "agentVersion": "0.3.0-demand-worker",
             },
         }
 
@@ -182,6 +201,8 @@ class WorkerAgent:
             base_url = "ws://" + self.base_url[len("http://") :]
         else:
             raise ValueError("orchestrator_url_must_use_http_scheme")
+        if self.cloud_mode:
+            return f"{base_url}/cloud/ml-workers/{quote(self.worker_id, safe='')}/stream"
         return f"{base_url}/v1/workers/{quote(self.worker_id, safe='')}/stream"
 
     async def _handle_orchestrator_event(
@@ -258,6 +279,7 @@ class WorkerAgent:
             raise RuntimeError("worker_stream_registration_failed")
         cursor = max(cursor, int(registration.get("eventCursor") or 0))
         self._event_cursor = cursor
+        self._execution_connected.set()
 
         async def send_heartbeats() -> None:
             while not stop_event.is_set():
@@ -314,13 +336,16 @@ class WorkerAgent:
     ) -> None:
         """Keep one bidirectional stream for worker control and lease renewal."""
 
+        proxy_options = {"proxy": None} if "proxy" in inspect.signature(connect).parameters else {}
         while not stop_event.is_set():
             try:
                 async with connect(
                     self._worker_stream_url(),
+                    additional_headers={"Authorization": "Bearer " + self.cloud_token} if self.cloud_mode else None,
                     open_timeout=10,
                     ping_interval=20,
                     ping_timeout=20,
+                    **proxy_options,
                 ) as connection:
                     await self._consume_worker_stream(
                         connection, stop_event, client, self._event_cursor
@@ -361,7 +386,7 @@ class WorkerAgent:
                 await self._retry_request(
                     client,
                     "POST",
-                    f"{self.base_url}/v1/tasks/{task_id}:append-logs",
+                    f"{self.api_url}/tasks/{task_id}:append-logs",
                     json={"leaseId": lease_id, "entries": entries},
                 )
             except httpx.HTTPStatusError as error:
@@ -405,7 +430,7 @@ class WorkerAgent:
             await self._retry_request(
                 client,
                 "POST",
-                f"{self.base_url}/v1/tasks/{task_id}:start",
+                f"{self.api_url}/tasks/{task_id}:start",
                 json={"leaseId": lease_id},
             )
             process = await asyncio.create_subprocess_exec(
@@ -467,7 +492,7 @@ class WorkerAgent:
             await self._retry_request(
                 client,
                 "POST",
-                f"{self.base_url}/v1/tasks/{task_id}:complete",
+                f"{self.api_url}/tasks/{task_id}:complete",
                 json={
                     "leaseId": lease_id,
                     "succeeded": succeeded,
@@ -498,6 +523,9 @@ class WorkerAgent:
             or len(self._scheduled_tasks) >= self.max_parallel
         ):
             return
+        if self._demand_idle_deadline is not None:
+            self._demand_idle_deadline.cancel()
+            self._demand_idle_deadline = None
         self._scheduled_tasks.add(task_id)
         execution = asyncio.create_task(self.execute(client, task))
         self.execution_tasks.add(execution)
@@ -505,6 +533,8 @@ class WorkerAgent:
 
     def _execution_finished(self, execution: asyncio.Task[None]) -> None:
         self.execution_tasks.discard(execution)
+        if self.cloud_mode and not self.execution_tasks:
+            self._arm_demand_idle(10)
         if execution.cancelled():
             return
         try:
@@ -517,9 +547,40 @@ class WorkerAgent:
                 exc_info=(type(error), error, error.__traceback__),
             )
 
+    def _arm_demand_idle(self, seconds):
+        if self._demand_idle_deadline is not None:
+            self._demand_idle_deadline.cancel()
+        def stop_if_idle():
+            self._demand_idle_deadline = None
+            if not self.execution_tasks and self._demand_execution_task is not None:
+                self._demand_execution_task.cancel()
+        self._demand_idle_deadline = asyncio.get_running_loop().call_later(seconds, stop_if_idle)
+
+    async def activate_execution(self):
+        """Open task control only for an explicit authorized execution demand."""
+        if self._demand_execution_task is None or self._demand_execution_task.done():
+            self._execution_connected.clear()
+            async def session():
+                stop = asyncio.Event()
+                async with httpx.AsyncClient(timeout=30, trust_env=False,
+                    headers={"Authorization": "Bearer " + self.cloud_token}) as client:
+                    try:
+                        await self._subscribe_orchestrator_events(stop, client)
+                    finally:
+                        stop.set()
+                        self._execution_connected.clear()
+            self._demand_execution_task = asyncio.create_task(session(), name="demand-worker-execution")
+        self._arm_demand_idle(60)
+        await asyncio.wait_for(self._execution_connected.wait(), timeout=15)
+
     async def run(self) -> None:
         self._require_isolated_runtime()
-        async with httpx.AsyncClient(timeout=30) as client:
+        if self.cloud_mode:
+            from .status_server import serve
+            await serve(self)
+            return
+        async with httpx.AsyncClient(timeout=30, headers=(
+            {"Authorization": "Bearer " + self.cloud_token} if self.cloud_mode else None)) as client:
             stop_event = asyncio.Event()
             event_subscription = asyncio.create_task(
                 self._subscribe_orchestrator_events(stop_event, client),

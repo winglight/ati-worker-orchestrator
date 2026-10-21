@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from contextlib import suppress
 from typing import Annotated
 
@@ -29,6 +30,7 @@ from .contracts import (
     TaskState,
     VastContainerCreate,
     VastOfferSearch,
+    Location,
     WorkerHeartbeat,
     WorkerRegistration,
     WorkerState,
@@ -215,15 +217,28 @@ async def list_workers(
     request: Request,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=100, alias="pageSize"),
+    tenantId: str | None = None,
+    userId: str | None = None,
 ) -> dict:
-    items, total = service(request).list_workers_page(
-        limit=page_size, offset=(page - 1) * page_size
-    )
-    return {"items": items, "total": total, "page": page, "pageSize": page_size}
+    orchestrator = service(request)
+    items, total = orchestrator.list_workers_page(
+        limit=page_size, offset=(page - 1) * page_size, tenant_id=tenantId)
+    from .remote_workers import may_execute
+    result = []
+    for item in items:
+        value = item.model_dump(mode="json", by_alias=True)
+        remote = orchestrator.store.get("remote_worker", item.worker_id)
+        if remote:
+            value["metadata"]["canActivate"] = bool(remote.get("endpoint") and may_execute(
+                orchestrator, item.worker_id, {"tenantId": tenantId, "userId": userId}))
+        result.append(value)
+    return {"items": result, "total": total, "page": page, "pageSize": page_size}
 
 
 @router.post("/workers")
 async def register_worker(payload: WorkerRegistration, request: Request) -> dict:
+    if service(request).store.get("remote_worker", payload.worker_id):
+        raise HTTPException(403, "remote_worker_requires_credential_control_stream")
     try:
         return {"worker": await service(request).register_worker(payload)}
     except (OrchestratorNotFound, OrchestratorConflict) as error:
@@ -231,7 +246,7 @@ async def register_worker(payload: WorkerRegistration, request: Request) -> dict
 
 
 @router.websocket("/workers/{worker_id}/stream")
-async def worker_stream(worker_id: str, websocket: WebSocket) -> None:
+async def worker_stream(worker_id: str, websocket: WebSocket, *, remote_enrollment: dict | None = None) -> None:
     """Maintain one bidirectional worker control connection.
 
     Registration, lease heartbeats, assignments, and cancellations all share
@@ -239,9 +254,12 @@ async def worker_stream(worker_id: str, websocket: WebSocket) -> None:
     the event cursor makes reconnects replay-safe.
     """
 
+    from uuid import uuid4
+    session = uuid4().hex
     await websocket.accept()
     orchestrator: OrchestratorService = websocket.app.state.orchestrator
     send_lock = asyncio.Lock()
+    connected = False
 
     async def send(message: dict) -> None:
         async with send_lock:
@@ -253,7 +271,7 @@ async def worker_stream(worker_id: str, websocket: WebSocket) -> None:
             await websocket.close(code=1008)
 
     try:
-        registration_message = await websocket.receive_json()
+        registration_message = await asyncio.wait_for(websocket.receive_json(), timeout=15)
         if not isinstance(registration_message, dict):
             await reject("invalid_registration", "registration_must_be_object")
             return
@@ -264,6 +282,25 @@ async def worker_stream(worker_id: str, websocket: WebSocket) -> None:
         if registration.worker_id != worker_id:
             await reject("worker_id_mismatch", "worker_id_mismatch")
             return
+        if worker_id in orchestrator.worker_connections:
+            await reject("worker_already_connected", "worker_already_connected")
+            return
+        if remote_enrollment is not None:
+            if (registration.image_template_ids != set(remote_enrollment["imageTemplateIds"])
+                or registration.capabilities != set(remote_enrollment["capabilities"])
+                or registration.max_parallel_tasks != remote_enrollment["maxParallelTasks"]):
+                await reject("enrollment_mismatch", "worker_configuration_must_match_enrollment")
+                return
+            registration = registration.model_copy(update={
+                "provider": "vast-ai" if remote_enrollment["provider"] == "VAST_AI" else "self-managed",
+                "location": Location.CLOUD if remote_enrollment["provider"] == "VAST_AI" else Location.NETWORK,
+                "metadata": {"remoteEnrollment": True, "tenantId": remote_enrollment["tenantId"]},
+            })
+        elif orchestrator.store.get("remote_worker", worker_id):
+            await reject("credential_required", "remote_worker_requires_credential")
+            return
+        orchestrator.worker_connections[worker_id] = session
+        connected = True
         try:
             requested_cursor = max(
                 0, int(registration_message.get("afterEventId") or 0)
@@ -326,7 +363,11 @@ async def worker_stream(worker_id: str, websocket: WebSocket) -> None:
 
         async def receive_commands() -> None:
             while True:
-                message = await websocket.receive_json()
+                message = await asyncio.wait_for(websocket.receive_json(), timeout=float(
+                    os.environ.get("ORCHESTRATOR_WORKER_STALE_SECONDS", "90")))
+                if remote_enrollment is not None:
+                    from .remote_workers import authenticate
+                    authenticate(orchestrator, worker_id, websocket.headers.get("authorization"))
                 if not isinstance(message, dict):
                     await reject("invalid_message", "message_must_be_object")
                     return
@@ -380,6 +421,12 @@ async def worker_stream(worker_id: str, websocket: WebSocket) -> None:
     except Exception:
         LOGGER.exception("Worker control stream failed for %s", worker_id)
         await reject("stream_failed", "worker_control_stream_failed")
+    finally:
+        if connected and orchestrator.worker_connections.get(worker_id) == session:
+            orchestrator.worker_connections.pop(worker_id, None)
+            raw = orchestrator.store.get("worker", worker_id)
+            if raw and raw.get("state") != "REVOKED":
+                await orchestrator.set_worker_state(worker_id, WorkerState.OFFLINE, "disconnect-" + session)
 
 
 @router.post("/workers/{worker_id}:drain")
@@ -399,6 +446,8 @@ async def drain_worker(
 
 @router.post("/workers/{worker_id}:heartbeat")
 async def heartbeat_worker(worker_id: str, payload: WorkerHeartbeat, request: Request) -> dict:
+    if service(request).store.get("remote_worker", worker_id):
+        raise HTTPException(403, "remote_worker_requires_credential_control_stream")
     try:
         return {"worker": await service(request).heartbeat_worker(worker_id, payload)}
     except (OrchestratorNotFound, OrchestratorConflict) as error:

@@ -1,7 +1,7 @@
 from fastapi.testclient import TestClient
-from test_orchestrator_api import task, worker
+from test_orchestrator_api import task, worker, create_app
 
-from worker_orchestrator.application import create_app
+
 
 
 def test_local_only_never_falls_through_to_available_cloud_worker(tmp_path):
