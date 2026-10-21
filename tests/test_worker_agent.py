@@ -259,3 +259,47 @@ async def test_worker_forwards_stderr_in_bounded_batches(
     assert [len(item["entries"]) for item in requests] == [20, 1]
     assert all(item["leaseId"] == "lease-1" for item in requests)
     assert tail.endswith("container log 20")
+
+
+@pytest.mark.asyncio
+async def test_empty_heartbeat_must_be_acknowledged_before_task_start(tmp_path, monkeypatch):
+    """Reproduce WS snapshot vs HTTP :start ordering without timing sleeps."""
+    from contextlib import suppress
+    monkeypatch.setenv('WORKER_IMAGE_TEMPLATE_IDS','image-python-cpu')
+    monkeypatch.setenv('WORKER_TASK_ROOT',str(tmp_path))
+    agent=WorkerAgent()
+    heartbeat_sent=asyncio.Event()
+    started=asyncio.Event()
+    messages=asyncio.Queue()
+    messages.put_nowait(json.dumps({'type':'registered','eventCursor':0}))
+    class Connection:
+        async def send(self, message):
+            if json.loads(message)['type']=='heartbeat':
+                assert json.loads(message)['runningTaskIds']==[]
+                heartbeat_sent.set()
+        async def recv(self): return await messages.get()
+    def handler(request):
+        if request.url.path.endswith(':start'): started.set()
+        return httpx.Response(200,json={})
+    task=_task();task['leaseId']='lease-1'
+    task['spec']['command']=['python','-c','print(\'{"outputArtifacts":[],"metrics":{},"actualCredits":"0"}\')']
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        stream=asyncio.create_task(agent._consume_worker_stream(Connection(),asyncio.Event(),client,0))
+        await asyncio.wait_for(heartbeat_sent.wait(),1.)
+        entered=asyncio.Event()
+        async def execute():
+            entered.set()
+            await agent.execute(client,task)
+        execution=asyncio.create_task(execute())
+        await entered.wait()
+        # The lifecycle lock must block the start while the empty snapshot is
+        # in flight. Readiness alone does not prove that it was processed.
+        await asyncio.wait_for(agent._execution_connected.wait(),1.)
+        assert agent._lease_transition.locked()
+        assert not started.is_set()
+        messages.put_nowait(json.dumps({'type':'heartbeat.ack'}))
+        await asyncio.wait_for(started.wait(),1.)
+        await asyncio.wait_for(execution,3.)
+        assert not agent.running
+        stream.cancel()
+        with suppress(asyncio.CancelledError): await stream
