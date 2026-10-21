@@ -87,6 +87,7 @@ class OrchestratorService:
         self.store = store
         self.vast = vast
         self.lease_seconds = max(15, int(lease_seconds))
+        self.worker_connections: dict[str, str] = {}
         self._schedule_lock = asyncio.Lock()
         self._event_condition = asyncio.Condition()
         self._event_revision = 0
@@ -117,10 +118,10 @@ class OrchestratorService:
         """Wait for a committed event, using storage notifications not polling."""
 
         while True:
+            observed_revision = self._event_revision
             events = self.events(after, upstream_service, worker_id)
             if events:
                 return events
-            observed_revision = self._event_revision
             async with self._event_condition:
                 if self._event_revision != observed_revision:
                     continue
@@ -149,26 +150,14 @@ class OrchestratorService:
         for image in DEFAULT_IMAGES:
             image_id = str(image["imageTemplateId"])
             current = self.store.get("image", image_id)
-            # Built-in image ids are a system contract. Older databases may
-            # contain records created before the command-prefix allowlist was
-            # mandatory; repair those records on startup instead of leaving a
-            # VERIFIED image that cannot safely execute any task.
-            if current is not None and all(
-                current.get(key) == image.get(key)
-                for key in ("image", "digest", "entrypoint", "defaultCapabilities")
-            ):
+            # Seeds are examples, not runnable image attestations. Preserve
+            # explicitly configured immutable images across process restarts.
+            if current is not None and (current.get("image"), current.get("digest")) != (image["image"], image["digest"]):
                 continue
-            self.store.put(
-                "image",
-                image_id,
-                {
-                    **image,
-                    "state": "VERIFIED",
-                    "verifiedAt": (current or {}).get("verifiedAt") or now,
-                    "updatedAt": now,
-                },
-                now,
-            )
+            if current is not None and current.get("state") == "DRAFT" and all(
+                    current.get(key) == image.get(key) for key in ("image", "digest", "entrypoint", "defaultCapabilities")):
+                continue
+            self.store.put("image", image_id, {**image, "state":"DRAFT", "verifiedAt":None, "updatedAt":now}, now)
 
     def migrate_worker_image_bindings(self) -> None:
         """Keep pre-contract workers visible but offline until they re-register."""
@@ -279,11 +268,14 @@ class OrchestratorService:
     def list_workers(self) -> list[Worker]:
         return [Worker.model_validate(item) for item in self.store.list("worker")]
 
-    def list_workers_page(self, *, limit: int = 50, offset: int = 0) -> tuple[list[Worker], int]:
-        rows, total = self.store.list_page("worker", limit=limit, offset=offset)
+    def list_workers_page(self, *, limit: int = 50, offset: int = 0, tenant_id: str | None = None) -> tuple[list[Worker], int]:
+        rows, total = self.store.list_page("worker", limit=limit, offset=offset, tenant_id=tenant_id)
         return [Worker.model_validate(item) for item in rows], total
 
     async def register_worker(self, payload: WorkerRegistration) -> Worker:
+        existing = self.store.get("worker", payload.worker_id)
+        if existing and existing.get("state") == "REVOKED":
+            raise OrchestratorConflict("worker_revoked")
         invalid_images = sorted(
             image_id
             for image_id in payload.image_template_ids
@@ -408,6 +400,7 @@ class OrchestratorService:
                 worker_id,
                 {"state": WorkerState.ACTIVE},
             )
+        self._event("worker", "worker.heartbeat", worker_id, {})
         await self.schedule()
         return worker
 
@@ -633,7 +626,9 @@ class OrchestratorService:
         return {"workersMarkedOffline": stale, "tasksRequeued": requeued, "tasksFailed": failed}
 
     def _worker_matches(self, worker: Worker, task: Task) -> bool:
+        from .remote_workers import may_execute
         return (
+            may_execute(self, worker.worker_id, task.spec.execution_scope) and
             worker.state is WorkerState.ACTIVE
             and worker.running_tasks < worker.max_parallel_tasks
             and task.spec.image_template_id in worker.image_template_ids
@@ -1095,6 +1090,8 @@ class OrchestratorService:
             return item
         if not _DIGEST_PATTERN.fullmatch(str(item.get("digest") or "")):
             raise OrchestratorConflict("immutable_sha256_digest_required")
+        if len(set(str(item["digest"])[7:])) == 1:
+            raise OrchestratorConflict("placeholder_image_digest_forbidden")
         if "@sha256:" not in str(item.get("image") or ""):
             raise OrchestratorConflict("digest_pinned_image_reference_required")
         if not str(item.get("image") or "").endswith(f"@{item['digest']}"):

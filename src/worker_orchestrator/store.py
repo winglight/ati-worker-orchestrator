@@ -351,25 +351,41 @@ class SqliteStore:
         return [json.loads(row["payload_json"]) for row in rows]
 
     def list_page(
-        self,
-        entity_type: str,
-        *,
-        limit: int,
-        offset: int,
+        self, entity_type: str, *, limit: int, offset: int, tenant_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
+        condition = "entity_type=?"
+        params: list[Any] = [entity_type]
+        if tenant_id is not None:
+            if entity_type == "worker":
+                condition += " AND (json_extract(payload_json, '$.metadata.tenantId')=? OR json_extract(payload_json, '$.metadata.remoteEnrollment') IS NULL)"
+            else:
+                condition += " AND json_extract(payload_json, '$.tenantId')=?"
+            params.append(tenant_id)
         with self._lock, self._connect() as connection:
-            total = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM entities WHERE entity_type=?",
-                    (entity_type,),
-                ).fetchone()[0]
-            )
+            total = int(connection.execute(
+                "SELECT COUNT(*) FROM entities WHERE " + condition, params).fetchone()[0])
             rows = connection.execute(
-                "SELECT payload_json FROM entities WHERE entity_type=? "
-                "ORDER BY updated_at DESC, entity_id LIMIT ? OFFSET ?",
-                (entity_type, limit, offset),
+                "SELECT payload_json FROM entities WHERE " + condition +
+                " ORDER BY updated_at DESC, entity_id LIMIT ? OFFSET ?", (*params, limit, offset)
             ).fetchall()
         return [json.loads(row["payload_json"]) for row in rows], total
+
+    def delete(self, entity_type: str, entity_id: str) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute("DELETE FROM entities WHERE entity_type=? AND entity_id=?", (entity_type, entity_id))
+
+    def clear_ephemeral_observations(self) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute("DELETE FROM entities WHERE entity_type='worker_observation'")
+
+    def latest_worker_observation(self, worker_id: str, epoch: str | None):
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT payload_json FROM entities WHERE entity_type='worker_observation' "
+                "AND json_extract(payload_json,'$.workerId')=? "
+                "AND json_extract(payload_json,'$.epoch')=? AND json_extract(payload_json,'$.active')=1 "
+                "ORDER BY updated_at DESC LIMIT 1", (worker_id, epoch)).fetchone()
+        return json.loads(row["payload_json"]) if row else {}
 
     def list_task_page(
         self,

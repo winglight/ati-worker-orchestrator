@@ -87,3 +87,9 @@ stable provider ownership label are persisted before the paid provider call.
 records observed hourly rate/runtime and an explicitly estimated cost, recovers
 an acknowledged create whose local final write failed, and surfaces owned but
 untracked rentals as `ORPHANED`. It never destroys an orphan automatically.
+
+## Installed ML workers (on-demand pairing)
+
+`python -m worker_orchestrator.installation --source <creator-issued.json> --target <private-installation.json>` creates a new `0600` installation file. Run the verified ML container with `WORKER_RUNTIME_MODE=container`, `WORKER_CLOUD_GATEWAY_URL=https://<public-gateway>` and `WORKER_INSTALLATION_FILE=<mounted-private-file>`. On startup it makes one scoped registration request, then exposes an inbound status listener (`WORKER_LISTEN_PORT`, default 8121). Cloud management uses administrator identity for directory discovery and LAN pairing; Vast workers require their creator's explicit pairing and maintained HTTPS endpoint. No provider key is stored in this enrollment registry.
+
+Status sockets exist only while a visible directory page subscribes. A signed short-lived status grant cannot activate execution. An explicit execution grant opens the existing outbound task control stream on demand; the idle connection is released after tasks finish. Task admission also requires the tenant/user pairing in `executionScope`. Worker liveness uses connection/deadline events; the application installs no periodic worker-state reaper. Existing task lease recovery remains separate.

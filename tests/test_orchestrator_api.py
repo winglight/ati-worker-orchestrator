@@ -1,12 +1,33 @@
 from __future__ import annotations
 
+import hashlib
+
 import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from worker_orchestrator.application import create_app
+from worker_orchestrator.application import create_app as create_unconfigured_app
 from worker_orchestrator.contracts import TaskSpec
+
+def create_app(**kwargs):
+    """Explicit metadata fixtures for scheduler tests; these are not image execution evidence."""
+    import hashlib
+    from worker_orchestrator.contracts import ImageTemplateWrite
+    from worker_orchestrator.service import DEFAULT_IMAGES
+    app=create_unconfigured_app(**kwargs)
+    service=app.state.orchestrator
+    for item in DEFAULT_IMAGES:
+        stored=service.store.get("image",item["imageTemplateId"])
+        if stored.get("digest") != item["digest"]:
+            continue
+        digest="sha256:"+hashlib.sha256(item["imageTemplateId"].encode()).hexdigest()
+        service.save_image(item["imageTemplateId"],ImageTemplateWrite(name=item["name"],
+            image=item["image"].split("@")[0]+"@"+digest,digest=digest,entrypoint=item["entrypoint"],
+            defaultCapabilities=item["defaultCapabilities"]),"fixture-image-"+item["imageTemplateId"])
+        service.verify_image(item["imageTemplateId"],"fixture-verify-"+item["imageTemplateId"])
+    return app
+
 
 
 class FakeVastProvider:
@@ -489,8 +510,8 @@ def test_image_template_lifecycle_and_provider_status(tmp_path) -> None:
             headers={"Idempotency-Key": "create-python-cpu-image"},
             json={
                 "name": "Python CPU",
-                "image": f"registry.example/ati/python-cpu@sha256:{'a' * 64}",
-                "digest": f"sha256:{'a' * 64}",
+                "image": f"registry.example/ati/python-cpu@sha256:{hashlib.sha256(b'fixture-a').hexdigest()}",
+                "digest": f"sha256:{hashlib.sha256(b'fixture-a').hexdigest()}",
                 "entrypoint": ["python", "-m", "ati_ml_runner"],
                 "defaultCapabilities": ["cpu", "python"],
             },
@@ -500,8 +521,8 @@ def test_image_template_lifecycle_and_provider_status(tmp_path) -> None:
             headers={"Idempotency-Key": "create-python-cpu-image"},
             json={
                 "name": "Python CPU",
-                "image": f"registry.example/ati/python-cpu@sha256:{'a' * 64}",
-                "digest": f"sha256:{'a' * 64}",
+                "image": f"registry.example/ati/python-cpu@sha256:{hashlib.sha256(b'fixture-a').hexdigest()}",
+                "digest": f"sha256:{hashlib.sha256(b'fixture-a').hexdigest()}",
                 "entrypoint": ["python", "-m", "ati_ml_runner"],
                 "defaultCapabilities": ["cpu", "python"],
             },
@@ -520,9 +541,9 @@ def test_image_template_lifecycle_and_provider_status(tmp_path) -> None:
         assert verified["state"] == "VERIFIED"
         assert replay_created["imageTemplateId"] == created["imageTemplateId"]
         assert replay_verified["verifiedAt"] == verified["verifiedAt"]
-        image_events = client.get(
+        image_events = [event for event in client.get(
             "/v1/events", params={"upstreamService": "image"}
-        ).json()["items"]
+        ).json()["items"] if event.get("subjectId") == created["imageTemplateId"]]
         assert sum(event["eventType"] == "image.created" for event in image_events) == 1
         assert sum(event["eventType"] == "image.verified" for event in image_events) == 1
         assert client.get("/v1/providers/vast-ai/status").json()["configured"] is False
@@ -535,8 +556,8 @@ def test_image_verification_rejects_a_reference_with_a_different_digest(tmp_path
             headers={"Idempotency-Key": "create-mismatched-image"},
             json={
                 "name": "Mismatched image",
-                "image": f"registry.example/ati/python-cpu@sha256:{'a' * 64}",
-                "digest": f"sha256:{'b' * 64}",
+                "image": f"registry.example/ati/python-cpu@sha256:{hashlib.sha256(b'fixture-a').hexdigest()}",
+                "digest": f"sha256:{hashlib.sha256(b'fixture-b').hexdigest()}",
                 "entrypoint": ["python", "-m", "ati_ml_runner"],
                 "defaultCapabilities": ["cpu", "python"],
             },
@@ -661,7 +682,7 @@ def test_vast_reconcile_updates_cost_recovers_pending_and_surfaces_orphan(tmp_pa
                 "label": "ati-orchestrator:container_orphan:forgotten-rental",
                 "actual_status": "running",
                 "status_msg": "healthy",
-                "image_uuid": "registry.example/orphan@sha256:" + "f" * 64,
+                "image_uuid": "registry.example/orphan@sha256:" + hashlib.sha256(b"fixture-f").hexdigest(),
                 "dph_total": 1.2,
                 "client_run_time": 3600,
             },
@@ -782,7 +803,7 @@ def test_task_rejects_command_outside_verified_image_entrypoint(tmp_path) -> Non
     assert response.json()["detail"] == "task_command_not_allowed_by_image"
 
 
-def test_startup_repairs_legacy_builtin_image_without_entrypoint(tmp_path) -> None:
+def test_startup_preserves_customized_image_without_silently_repairing_authority(tmp_path) -> None:
     app = create_app(database_path=str(tmp_path / "orchestrator.db"))
     with TestClient(app) as client:
         service = app.state.orchestrator
@@ -799,7 +820,8 @@ def test_startup_repairs_legacy_builtin_image_without_entrypoint(tmp_path) -> No
         cpu = next(item for item in repaired if item["imageTemplateId"] == "image-python-cpu")
 
     assert cpu["state"] == "VERIFIED"
-    assert cpu["entrypoint"] == ["python", "-m", "ati_ml_runner"]
+    # Customized image metadata is retained; seed startup cannot grant new authority.
+    assert cpu["entrypoint"] == []
 
 
 def test_assignment_filter_and_stale_worker_recovery(tmp_path) -> None:
@@ -1093,3 +1115,27 @@ def test_single_attempt_task_fails_closed_after_agent_loss_and_reconnects_worker
     assert heartbeat.json()["worker"]["state"] == "ACTIVE"
     assert after_reconnect["state"] == "FAILED"
     assert after_reconnect["attempt"] == 1
+
+
+def test_fresh_image_examples_are_drafts_and_cannot_be_verified_as_real_images(tmp_path):
+    app=create_unconfigured_app(database_path=str(tmp_path/'fresh.db'))
+    with TestClient(app) as client:
+        images=client.get('/v1/image-templates').json()['items']
+        assert all(image['state']=='DRAFT' for image in images)
+        response=client.post('/v1/image-templates/image-python-cpu:verify',headers={'Idempotency-Key':'reject-placeholder'})
+        assert response.status_code==409 and response.json()['detail']=='placeholder_image_digest_forbidden'
+
+
+def test_real_image_configuration_survives_restart_and_cuda_stays_unconfigured(tmp_path):
+    from worker_orchestrator.contracts import ImageTemplateWrite
+    path=str(tmp_path/'images.db')
+    first=create_unconfigured_app(database_path=path)
+    service=first.state.orchestrator
+    digest='sha256:'+hashlib.sha256(b'actual-immutable-image-contract').hexdigest()
+    service.save_image('image-pytorch-cpu',ImageTemplateWrite(name='Pinned CPU dependency fixture',
+        image='example/pytorch@'+digest,digest=digest,entrypoint=['python','-m','ati_ml_runner'],
+        defaultCapabilities={'cpu','checkpoint','python'}),'configure-image')
+    verified=service.verify_image('image-pytorch-cpu','verify-pinned')
+    restarted=create_unconfigured_app(database_path=path)
+    assert restarted.state.orchestrator.store.get('image','image-pytorch-cpu')==verified
+    assert restarted.state.orchestrator.store.get('image','image-pytorch-cuda')['state']=='DRAFT'
