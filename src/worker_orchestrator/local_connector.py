@@ -281,8 +281,11 @@ class Connector:
         await self.connect(open_browser=False)
         if self.component == 'AGENT' and not self.agent_command:
             raise ValueError('USER_AGENT_ADAPTER_REQUIRED')
-        capabilities = {'AGENT': ['AI'], 'TRADING': ['TRADING'],
-                        'RESEARCH': ['BACKTEST', 'SIMULATION', 'MONTE_CARLO', 'RESEARCH_COMPUTE']}[self.component]
+        capabilities = {
+            'AGENT': ['AI'],
+            'TRADING': ['TRADING'],
+            'RESEARCH': ['BACKTEST', 'SIMULATION', 'MONTE_CARLO', 'RESEARCH_COMPUTE'],
+        }[self.component]
         components = {self.component: {'capabilities': capabilities, 'version': VERSION, 'maxParallel': 1,
                                       'adapter': 'stdio-json-v1' if self.component == 'AGENT' else 'native'}}
         while True:
@@ -384,4 +387,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-
