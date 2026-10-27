@@ -281,7 +281,8 @@ class Connector:
         await self.connect(open_browser=False)
         if self.component == 'AGENT' and not self.agent_command:
             raise ValueError('USER_AGENT_ADAPTER_REQUIRED')
-        capabilities = ['AI'] if self.component == 'AGENT' else ['BACKTEST', 'SIMULATION', 'MONTE_CARLO', 'RESEARCH_COMPUTE']
+        capabilities = {'AGENT': ['AI'], 'TRADING': ['TRADING'],
+                        'RESEARCH': ['BACKTEST', 'SIMULATION', 'MONTE_CARLO', 'RESEARCH_COMPUTE']}[self.component]
         components = {self.component: {'capabilities': capabilities, 'version': VERSION, 'maxParallel': 1,
                                       'adapter': 'stdio-json-v1' if self.component == 'AGENT' else 'native'}}
         while True:
@@ -294,6 +295,11 @@ class Connector:
                         raise
                     # A research-only account is bound, but trading still needs
                     # its own feature entitlement.
+                if self.component == 'TRADING':
+                    # Trading-only installations still need the single grant
+                    # writer, but must never advertise or claim research work.
+                    await asyncio.sleep(20)
+                    continue
                 await self.recover_outbox()
                 claimed = await self.post('claim', {'component': self.component})
                 task = claimed.get('task')
@@ -350,7 +356,7 @@ def main():
     parser.add_argument('action', choices=['connect', 'run', 'status'])
     parser.add_argument('--gateway', required=True)
     parser.add_argument('--state-dir', required=True)
-    parser.add_argument('--component', choices=['RESEARCH', 'AGENT'], default='RESEARCH')
+    parser.add_argument('--component', choices=['RESEARCH', 'AGENT', 'TRADING'], default='RESEARCH')
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--rebind', action='store_true', help='Explicitly replace revoked binding; stop other components first')
     parser.add_argument('--agent-command', nargs=argparse.REMAINDER, help='JSON stdio adapter command; place this option last')
@@ -378,3 +384,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+
