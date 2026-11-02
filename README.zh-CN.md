@@ -46,7 +46,13 @@ Orchestrator 分配任务、跟踪执行，不生成策略信号、不持有交�
 
 ## 安装与开发
 
-普通用户请使用[Runtime 安装页](https://ati.broyustudio.com/local-runtime)和[安装器仓库](https://github.com/winglight/algo-trader-ib)。单独安装本仓库不会安装完整交易系统、Studio 或其私有研究服务。源码公开准备期间，已有发行版和环境授权要求继续适用。
+普通用户通过 [winglight/algo-trader-ib](https://github.com/winglight/algo-trader-ib) 一键安装完整 ATI 交易系统：
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/winglight/algo-trader-ib/main/scripts/install.sh)"
+```
+
+macOS、Linux 用户在系统终端执行；Windows 用户在 WSL 的 Linux 终端执行。单独安装本仓库不会安装完整交易系统、Studio 或其私有研究服务。源码公开准备期间，已有发行版和环境授权要求继续适用。
 
 Python 3.11+ 开发检查：
 

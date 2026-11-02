@@ -46,7 +46,13 @@ The control API is for trusted applications on an isolated network and must not 
 
 ## Getting started
 
-End users should follow the [Runtime installation page](https://ati.broyustudio.com/local-runtime) and [installer repository](https://github.com/winglight/algo-trader-ib). Installing this repository alone does not install the trading application, Studio or its private research services. Existing release / environment authorization requirements still apply during source-publication preparation.
+End users can install the complete ATI trading system through [winglight/algo-trader-ib](https://github.com/winglight/algo-trader-ib):
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/winglight/algo-trader-ib/main/scripts/install.sh)"
+```
+
+Run it in a macOS or Linux terminal, or a WSL Linux terminal on Windows. Installing this repository alone does not install the trading application, Studio or its private research services. Existing release / environment authorization requirements still apply during source-publication preparation.
 
 Python 3.11+ developer checks:
 
