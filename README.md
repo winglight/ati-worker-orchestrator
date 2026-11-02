@@ -1,9 +1,89 @@
 # ATI Worker Orchestrator
 
-Generic task placement, workers, leases and durable task events, with local
-connector and Agent adapters. Broker and provider credentials remain with their
-own execution environments.
+**Execution infrastructure for bounded, recoverable research tasks.**
 
-Requires Python 3.11+. Install development dependencies with `python -m pip
-install -e ".[test]"`, then run `python -m pytest`. The control API is intended
-for trusted callers on an isolated network and must not be exposed publicly.
+[English](README.md) · [简体中文](README.zh-CN.md) · [ATI Product](https://ati.broyustudio.com/) · [Studio](https://ati-studio.broyustudio.com/) · [Resources](https://ati.broyustudio.com/resources)
+
+A generic execution plane for task placement, workers, leases, ordered events and local Agent connectors. It helps run supported work reliably; strategy interpretation and research decisions belong to its consumers.
+
+## Related projects
+
+| Project | Responsibility |
+| --- | --- |
+| [algo-trader](https://github.com/winglight/algo-trader) | Local strategy execution, APIs and broker integration |
+| [ati-frontend](https://github.com/winglight/ati-frontend) | Browser console |
+| [ati-shared-sdk](https://github.com/winglight/ati-shared-sdk) | Shared strategy semantics, replay, risk and model contracts |
+| **[ati-worker-orchestrator](https://github.com/winglight/ati-worker-orchestrator)** | Task infrastructure and connectors; this repository |
+| [Installer](https://github.com/winglight/algo-trader-ib) | User-facing runtime and supported local worker installation |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Caller[Authorized application] --> Tasks[Durable tasks and placement]
+    Tasks --> Worker[Worker and lease]
+    Worker --> Executor[Supported workload image]
+    Executor --> Results[Results and ordered events]
+    Results --> Caller
+    Local[User environment connector] <--> Tasks
+    Agent[User-provided AI Agent] <--> Local
+```
+
+The orchestrator schedules workload contracts and tracks execution. It does not generate strategy signals, own a brokerage account or decide whether a research result is profitable. Broker credentials stay within the trading environment; provider credentials belong to their configured execution component and must not enter ordinary task payloads or results.
+
+## Capabilities and boundaries
+
+| Capability | Role | Boundary |
+| --- | --- | --- |
+| Task lifecycle | Durable state, idempotent task submission, leases, cancellation and ordered events | A recovered task still follows the caller's authorization and budget |
+| Placement | Worker registration and supported execution-resource placement | Requires a compatible workload image and worker capability |
+| Local connectors | Connect supported user compute and Agent execution to the application | Some current workloads still depend on private native worker components; standalone public distribution is not complete |
+| ML strategies | Infrastructure for supported training / inference workloads | Model algorithms and strategy semantics are owned by the workload and Shared SDK |
+| Optimization and MCP | Execute tasks requested by an authorized research application or Agent integration | Studio owns research planning and validation; this project is not the Studio research MCP server |
+| Options | Generic task infrastructure can serve a compatible options consumer | **Complete options trading has not been fully tested**; no claim of end-to-end options execution support follows from scheduling a task |
+
+The control API is for trusted applications on an isolated network and must not be exposed as a public, unauthenticated endpoint. A local Agent connection does not grant broker mutation rights.
+
+## Getting started
+
+End users should follow the [Runtime installation page](https://ati.broyustudio.com/local-runtime) and [installer repository](https://github.com/winglight/algo-trader-ib). Installing this repository alone does not install the trading application, Studio or its private research services. Existing release / environment authorization requirements still apply during source-publication preparation.
+
+Python 3.11+ developer checks:
+
+```bash
+python -m pip install -e ".[test]"
+python -m pytest -q
+```
+
+Deployment must supply an appropriate execution environment, workload images and narrowly scoped credentials. Never publish enrollment files, credentials or private task data.
+
+## Research with ATI Studio
+
+[ATI Studio](https://ati.broyustudio.com/strategy-studio) combines strategy design, Audit, experiments, optimization and evidence review. Its research MCP integration lets a user-authorized Agent coordinate supported work from an idea to historical validation. Supported self-provided Agent / local-compute paths avoid the corresponding platform AI / compute credits; hosted resources and third-party fees remain separate.
+
+| Official tutorial | English | 简体中文 |
+| --- | --- | --- |
+| Studio introduction | [Watch](https://www.youtube.com/watch?v=D6GvucbvlsE) | [观看](https://www.youtube.com/watch?v=cq6NVFWaqf8) |
+| MCP: ideas to evidence | [Watch](https://www.youtube.com/watch?v=BN75Ad_sccQ) | [观看](https://www.youtube.com/watch?v=Ymm1XCHkg1g) |
+| ATI × Kanban research workflow | [Watch](https://www.youtube.com/watch?v=3PCpORew5H0) | [观看](https://www.youtube.com/watch?v=JAnEObCZXHE) |
+
+The [official resource library](https://ati.broyustudio.com/resources) publishes these videos. **Installation recordings are planned and not yet available.** Refer to the written installation guide and [current Studio plans](https://ati.broyustudio.com/pricing).
+
+## Source availability and commercial authorization
+
+The public-source target covers reviewed generic execution components and local connector / Agent integration contracts. Studio's private research control plane, prompts, business configuration and internal deployment material are outside that scope. Component separation and publication review are still in progress.
+
+ATI's own-code release policy permits free personal use with one's own funds / accounts, including trading profits. Institutional production use and external commercial services, OEM / white-label use, embedding and commercial redistribution require separate written authorization. This is a **source-available** policy with commercial-use restrictions; the definitive root license text remains pending publication. This README does not replace a license or grant additional rights. Dependencies and previously licensed versions retain their terms.
+
+Studio subscriptions, software commercial licenses and metered resources are separate. Contact [official support](https://ati.broyustudio.com/support) for licensing and deployment services. User strategies and data remain the user's assets.
+
+## Roadmap
+
+- [ ] Finish public connector / private workload separation and clean-source installation validation.
+- [ ] Improve capability discovery, resource reporting and compatibility diagnostics.
+- [ ] Expand tested recovery paths for disconnections, cancellation, worker restarts and duplicate results.
+- [ ] Simplify scoped Agent enrollment and execution controls across supported consumers.
+- [ ] Extend ML / research workload compatibility without embedding strategy business logic in the scheduler.
+- [ ] Publish bilingual integration examples and installation / upgrade videos.
+
+These are planned directions, not completed features or dated commitments. Task completion and historical validation do not guarantee future trading performance.

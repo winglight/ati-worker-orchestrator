@@ -1,0 +1,89 @@
+# ATI Worker Orchestrator · 任务执行与连接器
+
+**支持有边界、可恢复的研究任务执行。**
+
+[English](README.md) · [简体中文](README.zh-CN.md) · [ATI 产品网站](https://ati.broyustudio.com/) · [进入 Studio](https://ati-studio.broyustudio.com/) · [视频资源](https://ati.broyustudio.com/resources)
+
+本项目提供通用任务分配、Worker、租约、有序事件和本地 Agent 连接器，帮助可靠执行已支持的工作。策略解释和研究决策由消费者负责。
+
+## 关联项目
+
+| 项目 | 职责 |
+| --- | --- |
+| [algo-trader](https://github.com/winglight/algo-trader) | 本地策略执行、API 和券商集成 |
+| [ati-frontend](https://github.com/winglight/ati-frontend) | 浏览器控制台 |
+| [ati-shared-sdk](https://github.com/winglight/ati-shared-sdk) | 策略语义、回放、风控和模型契约 |
+| **[ati-worker-orchestrator](https://github.com/winglight/ati-worker-orchestrator)** | 任务执行基础设施与连接器，本仓库 |
+| [安装器](https://github.com/winglight/algo-trader-ib) | 用户运行系统及已支持本地 Worker 的安装入口 |
+
+## 架构
+
+```mermaid
+flowchart LR
+    Caller[获授权的应用] --> Tasks[持久任务与资源分配]
+    Tasks --> Worker[Worker 与租约]
+    Worker --> Executor[支持的任务镜像]
+    Executor --> Results[结果与有序事件]
+    Results --> Caller
+    Local[用户环境连接器] <--> Tasks
+    Agent[用户自己的 AI Agent] <--> Local
+```
+
+Orchestrator 分配任务、跟踪执行，不生成策略信号、不持有交易账户，也不判断研究结果是否盈利。券商凭据留在交易环境；算力提供方凭据属于对应执行组件，不应放入普通任务输入和结果。
+
+## 功能与边界
+
+| 能力 | 本项目职责 | 边界 |
+| --- | --- | --- |
+| 任务生命周期 | 持久状态、幂等提交、租约、取消和有序事件 | 任务恢复后仍遵守调用方授权及预算 |
+| 资源分配 | Worker 注册与支持的执行资源分配 | 必须有兼容任务镜像和 Worker 能力 |
+| 本地连接器 | 将受支持的用户算力和 Agent 接入应用 | 部分任务仍依赖私有原生 Worker，独立公开发行尚未完成 |
+| ML 策略 | 为已支持训练／推理任务提供执行基础设施 | 模型算法与策略语义由任务实现及 Shared SDK 负责 |
+| 优化与 MCP | 执行获授权研究应用或 Agent 集成提交的任务 | Studio 负责研究规划和验证，本仓库不是 Studio 研究 MCP 服务端 |
+| 期权 | 可为兼容的期权消费者提供通用任务设施 | **完整期权交易尚未全面测试**；任务可被调度不代表期权端到端执行已就绪 |
+
+控制 API 面向隔离网络中的可信应用，不应作为无身份验证的公网入口。本地 Agent 连接本身不会授予券商写操作权限。
+
+## 安装与开发
+
+普通用户请使用[Runtime 安装页](https://ati.broyustudio.com/local-runtime)和[安装器仓库](https://github.com/winglight/algo-trader-ib)。单独安装本仓库不会安装完整交易系统、Studio 或其私有研究服务。源码公开准备期间，已有发行版和环境授权要求继续适用。
+
+Python 3.11+ 开发检查：
+
+```bash
+python -m pip install -e ".[test]"
+python -m pytest -q
+```
+
+部署方需提供合适的执行环境、任务镜像和最小范围凭据。不要公开注册文件、凭据或私有任务数据。
+
+## 使用 ATI Studio 研究策略
+
+[ATI Studio](https://ati.broyustudio.com/strategy-studio)将策略设计、Audit、实验、优化和证据评审组织在一起。其研究 MCP 让用户授权的 Agent 编排从想法到历史验证的受支持流程。已支持的自有 Agent／本地计算路径不消耗对应的平台 AI／计算 credits；托管资源与第三方费用分别计算。
+
+| 官方教程 | 中文 | English |
+| --- | --- | --- |
+| Studio 入门 | [观看](https://www.youtube.com/watch?v=cq6NVFWaqf8) | [Watch](https://www.youtube.com/watch?v=D6GvucbvlsE) |
+| MCP：从灵感到证据 | [观看](https://www.youtube.com/watch?v=Ymm1XCHkg1g) | [Watch](https://www.youtube.com/watch?v=BN75Ad_sccQ) |
+| ATI × Kanban 自动化研究 | [观看](https://www.youtube.com/watch?v=JAnEObCZXHE) | [Watch](https://www.youtube.com/watch?v=3PCpORew5H0) |
+
+上述视频来自[官网资源库](https://ati.broyustudio.com/resources)。**安装视频待录制，目前尚未发布。** 请使用文字安装说明，并查看[当前 Studio 套餐](https://ati.broyustudio.com/pricing)。
+
+## 源码公开与商业授权
+
+公开目标包括已审查的通用执行组件、本地连接器和 Agent 集成契约。Studio 私有研究控制面、提示词、业务配置及内部部署资料不在公开范围内。组件分离与发布审查仍在进行。
+
+ATI 自有代码的发布政策为：个人使用本人资金和账户免费，包括交易获利；机构内部生产使用、对外商业服务、OEM／白标、嵌入和商业再分发需要单独书面授权。这是带商用限制的 **source-available** 政策，正式根许可证尚待发布，本文不能代替正式许可或额外授予权利。第三方依赖及已授权历史版本继续适用原有条款。
+
+Studio 订阅、软件商用许可和按量资源分别提供权益。商业授权和部署服务请联系[官方支持](https://ati.broyustudio.com/support)。用户策略和数据仍归用户。
+
+## 后续开发计划
+
+- [ ] 完成公共连接器与私有任务实现分离，以及干净源码安装验收。
+- [ ] 改进能力发现、资源信息和兼容性诊断。
+- [ ] 扩展断连、取消、Worker 重启和重复结果的恢复验证。
+- [ ] 简化跨消费者的 Agent 注册、权限与执行控制。
+- [ ] 扩展 ML／研究任务兼容范围，不将策略业务逻辑塞入调度器。
+- [ ] 补充中英文集成示例和安装、升级视频。
+
+以上为规划方向，不代表已完成或固定日期承诺。任务完成和历史验证不保证未来交易收益。
