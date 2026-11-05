@@ -1,6 +1,6 @@
-# ATI Algotrading System · Worker Orchestrator
+# ATI Trading System · Worker Orchestrator
 
-Product names: **ATI Algotrading System** (English) / **ATI交易系统** (Chinese). Studio, Cloud, Local Runtime and SDK identify features or components of this system.
+Product names: **ATI Trading System** (English) / **ATI交易系统** (Chinese). Cloud Studio is a separate product: ATI Strategy Studio / ATI策略研究. Local Runtime and SDK identify components.
 
 **Execution infrastructure for bounded, recoverable research tasks.**
 
