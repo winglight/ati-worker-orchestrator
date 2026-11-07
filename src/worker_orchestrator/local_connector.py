@@ -153,24 +153,11 @@ class Connector:
             stdin=asyncio.subprocess.PIPE if input_bytes else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
         communication = asyncio.create_task(self.process.communicate(input_bytes))
-        deadline = task['leaseExpiresAt']
         try:
-            while not communication.done():
-                done, _ = await asyncio.wait({communication}, timeout=min(20, max(0.1, deadline - time.time())))
-                if done:
-                    break
-                try:
-                    renewed = await self.post(f"tasks/{task['taskId']}/renew", {'leaseId': task['leaseId']})
-                    deadline = renewed['leaseExpiresAt']
-                    task['researchPermit'] = renewed.get('researchPermit')
-                    if task['researchPermit']:
-                        deadline = min(deadline, task['researchPermit']['validUntil'])
-                    self.save_lease(task, deadline)
-                except httpx.HTTPStatusError:
-                    raise RuntimeError('LOCAL_LEASE_LOST')
-                except httpx.HTTPError:
-                    if time.time() >= deadline:
-                        raise RuntimeError('LOCAL_LEASE_EXPIRED_OFFLINE')
+            # run() owns the sole renewal task. The subprocess watchdog reads
+            # its atomically published deadline even if this process disappears.
+            # A second HTTP renewer used a stale private deadline and could kill
+            # a task whose lease had just been extended by the first renewer.
             output, errors = await communication
             if self.process.returncode:
                 detail = errors.decode(errors='replace').strip()[-1500:]
@@ -187,6 +174,35 @@ class Connector:
             if not communication.done():
                 await communication
             self.process = None
+
+    async def maintain_task_lease(self, task, execution, components, *, clock=time.time,
+                                  sleep=asyncio.sleep):
+        deadline = task['leaseExpiresAt']
+        while not execution.done():
+            await sleep(min(20, max(0.1, deadline - clock())))
+            if execution.done():
+                return
+            try:
+                value = await self.post(f"tasks/{task['taskId']}/renew", {'leaseId': task['leaseId']})
+                task['leaseExpiresAt'] = value['leaseExpiresAt']
+                task['researchPermit'] = value.get('researchPermit')
+                deadline = value['leaseExpiresAt']
+                if task['researchPermit']:
+                    deadline = min(deadline, task['researchPermit']['validUntil'])
+                self.save_lease(task, deadline)
+            except httpx.HTTPError as exc:
+                permanent = (isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code not in {408, 425, 429, 500, 502, 503, 504})
+                if permanent or clock() >= deadline:
+                    execution.cancel()
+                    raise RuntimeError('LOCAL_EXECUTION_LEASE_LOST' if permanent
+                        else 'LOCAL_LEASE_EXPIRED_OFFLINE') from exc
+                continue
+            # A failed presence heartbeat cannot revoke a successful task renew.
+            try:
+                await self.post('heartbeat', {'components': components})
+            except httpx.HTTPError:
+                pass
 
     async def execute(self, task):
         if task['packet'].get('researchExecution'):
@@ -282,23 +298,7 @@ class Connector:
                 if task:
                     result, error = None, None
                     execution = asyncio.create_task(self.execute(task))
-                    async def maintain_lease():
-                        deadline = task['leaseExpiresAt']
-                        while not execution.done():
-                            await asyncio.sleep(min(20, max(0.1, deadline - time.time())))
-                            try:
-                                value = await self.post(f"tasks/{task['taskId']}/renew", {'leaseId': task['leaseId']})
-                                deadline = value['leaseExpiresAt']
-                                task['researchPermit'] = value.get('researchPermit')
-                                if task['researchPermit']:
-                                    deadline = min(deadline, task['researchPermit']['validUntil'])
-                                self.save_lease(task, deadline)
-                                await self.post('heartbeat', {'components': components})
-                            except httpx.HTTPError as exc:
-                                if isinstance(exc, httpx.HTTPStatusError) or time.time() >= deadline:
-                                    execution.cancel()
-                                    raise RuntimeError('LOCAL_EXECUTION_LEASE_LOST') from exc
-                    watcher = asyncio.create_task(maintain_lease())
+                    watcher = asyncio.create_task(self.maintain_task_lease(task, execution, components))
                     try:
                         finished, _ = await asyncio.wait({execution, watcher}, return_when=asyncio.FIRST_COMPLETED)
                         if watcher in finished:

@@ -1,0 +1,63 @@
+import asyncio
+import json
+import time
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from worker_orchestrator.local_connector import Connector
+
+
+@pytest.mark.asyncio
+async def test_single_renewal_uses_latest_grant_despite_heartbeat_and_transient_errors(tmp_path):
+    c=Connector('http://testserver',tmp_path);now=[0];future=asyncio.get_running_loop().create_future()
+    task={'taskId':'task','leaseId':'lease','leaseExpiresAt':90};renewals=[0]
+    async def sleep(_):now[0]+=20
+    async def post(path,body):
+        if path=='heartbeat':raise httpx.ReadTimeout('presence unavailable')
+        renewals[0]+=1
+        if renewals[0]==2:
+            now[0]=95  # The first grant extended the deadline to 200.
+            raise httpx.ReadTimeout('transient request failure')
+        if renewals[0]==3:future.set_result(None)
+        return {'leaseExpiresAt':200+renewals[0]}
+    c.post=post
+    try:
+        await c.maintain_task_lease(task,future,{},clock=lambda:now[0],sleep=sleep)
+        assert not future.cancelled() and task['leaseExpiresAt']==203
+        assert json.loads(c.lease_file(task).read_text())['deadline']==203
+    finally:await c.http.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status',[403,409,503,None])
+async def test_server_rejection_or_real_expiry_fences_execution(tmp_path,status):
+    c=Connector('http://testserver',tmp_path);future=asyncio.get_running_loop().create_future();now=[0]
+    task={'taskId':'task','leaseId':'lease','leaseExpiresAt':90}
+    async def sleep(_):now[0]=91 if status in {None,503} else 20
+    async def post(*args):
+        if status is None:raise httpx.ReadTimeout('offline')
+        req=httpx.Request('POST','http://testserver/renew')
+        raise httpx.HTTPStatusError('server rejected',request=req,response=httpx.Response(status,request=req))
+    c.post=post
+    try:
+        with pytest.raises(RuntimeError,match='LEASE'):
+            await c.maintain_task_lease(task,future,{},clock=lambda:now[0],sleep=sleep)
+        assert future.cancelled()
+    finally:await c.http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_native_subprocess_has_no_second_http_renewer(tmp_path,monkeypatch):
+    import sys
+    from pathlib import Path
+    monkeypatch.setenv('PYTHONPATH',str(Path(__file__).resolve().parents[1]/'src'))
+    c=Connector('http://testserver',tmp_path,component='AGENT')
+    task={'taskId':'task','leaseId':'lease','leaseExpiresAt':time.time()+90,'kind':'AI'}
+    c.save_lease(task,task['leaseExpiresAt']);c.post=AsyncMock(side_effect=AssertionError('second renewer'))
+    directory=tmp_path/'task';directory.mkdir()
+    try:
+        raw=await c.supervise(task,[sys.executable,'-c','print("ok")'],directory)
+        assert raw.strip()==b'ok';c.post.assert_not_awaited()
+    finally:await c.http.aclose()
