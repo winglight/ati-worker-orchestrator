@@ -257,10 +257,24 @@ class Connector:
         grant['installation'] = {key: self.identity[key] for key in ('installId', 'fingerprint')}
         atomic_json(path, grant)
 
+    async def publish_result(self, task_id, receipt):
+        try:
+            return await self.post(f'tasks/{task_id}/complete', receipt)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 413 or not isinstance(receipt.get('result'), dict):
+                raise
+            # Preserve the exact completed evidence locally. A deterministic
+            # ingress rejection is a technical failure, never permission to
+            # expire the lease and compute the same task endlessly.
+            atomic_json(self.directory / (self.component.lower() + '-rejected-outbox') / (task_id + '.json'), receipt)
+            return await self.post(f'tasks/{task_id}/complete', {
+                'leaseId': receipt['leaseId'], 'result': None,
+                'error': 'LOCAL_RESULT_TOO_LARGE: Completion rejected the report; exact result retained locally. Report the error before retrying.'})
+
     async def recover_outbox(self):
         for path in sorted((self.directory / (self.component.lower() + '-outbox')).glob('*.json')):
             try:
-                await self.post(f'tasks/{path.stem}/complete', json.loads(path.read_text()))
+                await self.publish_result(path.stem, json.loads(path.read_text()))
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code not in {404, 409}:
                     raise
@@ -318,7 +332,7 @@ class Connector:
                     # Durable outbox: retain exact receipt after uncertain delivery.
                     receipt = {'leaseId': task['leaseId'], 'result': result, 'error': error}
                     atomic_json(self.directory / (self.component.lower() + '-outbox') / (task['taskId'] + '.json'), receipt)
-                    await self.post(f"tasks/{task['taskId']}/complete", receipt)
+                    await self.publish_result(task['taskId'], receipt)
                     (self.directory / (self.component.lower() + '-outbox') / (task['taskId'] + '.json')).unlink()
                 else:
                     await asyncio.sleep(3)

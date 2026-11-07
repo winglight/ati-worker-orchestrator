@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from worker_orchestrator.local_connector import Connector
+from worker_orchestrator.local_connector import atomic_json
 
 
 @pytest.mark.asyncio
@@ -83,4 +84,40 @@ async def test_explicit_presence_authorization_revocation_is_not_ignored(tmp_pat
         with pytest.raises(RuntimeError,match='AUTHORIZATION_REVOKED'):
             await c.maintain_task_lease(task,future,{},clock=lambda:20,sleep=sleep)
         assert future.cancelled()
+    finally:await c.http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_oversized_completed_result_is_retained_and_failed_instead_of_recomputed(tmp_path):
+    c=Connector('http://testserver',tmp_path);receipt={'leaseId':'original-lease','result':{'native':'exact report'},'error':None}
+    path=tmp_path/'research-outbox'/'task.json';atomic_json(path,receipt);calls=[]
+    async def post(path,body):
+        calls.append(body)
+        if body['result'] is not None:
+            request=httpx.Request('POST','http://testserver/complete')
+            raise httpx.HTTPStatusError('too large',request=request,response=httpx.Response(413,request=request))
+        assert body['leaseId']=='original-lease' and body['error'].startswith('LOCAL_RESULT_TOO_LARGE')
+        return {'status':'FAILED'}
+    c.post=post;c.execute=AsyncMock(side_effect=AssertionError('must not recompute'))
+    try:
+        await c.recover_outbox()
+        assert not path.exists()
+        assert json.loads((tmp_path/'research-rejected-outbox/task.json').read_text())==receipt
+        assert len(calls)==2;c.execute.assert_not_awaited()
+    finally:await c.http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_unknown_error_ack_keeps_exact_report_for_receipt_recovery(tmp_path):
+    c=Connector('http://testserver',tmp_path);receipt={'leaseId':'lease','result':{'native':'retained'},'error':None}
+    path=tmp_path/'research-outbox/task.json';atomic_json(path,receipt)
+    async def post(path,body):
+        if body['result'] is None:raise httpx.ReadTimeout('unknown acknowledgement')
+        request=httpx.Request('POST','http://testserver/complete')
+        raise httpx.HTTPStatusError('too large',request=request,response=httpx.Response(413,request=request))
+    c.post=post
+    try:
+        with pytest.raises(httpx.ReadTimeout):await c.recover_outbox()
+        assert json.loads(path.read_text())==receipt
+        assert json.loads((tmp_path/'research-rejected-outbox/task.json').read_text())==receipt
     finally:await c.http.aclose()
