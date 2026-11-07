@@ -9,7 +9,6 @@ import json
 import os
 import secrets
 import signal
-import sqlite3
 import sys
 import time
 import webbrowser
@@ -21,13 +20,15 @@ import httpx
 VERSION = 'local-execution.v2'
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, mode=0o600):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = path.with_suffix('.tmp-' + secrets.token_hex(4))
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as file:
         json.dump(value, file)
+        if mode != 0o600:
+            os.fchmod(file.fileno(), mode)
     temporary.replace(path)
 
 
@@ -74,8 +75,8 @@ class Connector:
         permit = task.get('researchPermit')
         if permit:
             deadline = min(deadline, permit['validUntil'])
-        atomic_json(path, {'deadline': deadline, 'researchPermit': permit})
-        path.chmod(0o644)
+        # The unprivileged watchdog must be able to read either version during renewal.
+        atomic_json(path, {'deadline': deadline, 'researchPermit': permit}, mode=0o644)
 
     async def post(self, path, payload, *, authenticated=True):
         identity = installation(self.directory)
@@ -172,7 +173,8 @@ class Connector:
                         raise RuntimeError('LOCAL_LEASE_EXPIRED_OFFLINE')
             output, errors = await communication
             if self.process.returncode:
-                raise RuntimeError('LOCAL_EXECUTOR_FAILED: ' + errors.decode(errors='replace')[-1500:])
+                detail = errors.decode(errors='replace').strip()[-1500:]
+                raise RuntimeError('LOCAL_EXECUTOR_FAILED: ' + (detail or f'process exited with code {self.process.returncode}'))
             return output
         finally:
             if self.process.returncode is None:
@@ -185,37 +187,6 @@ class Connector:
             if not communication.done():
                 await communication
             self.process = None
-
-    async def prepare_data(self, task, directory):
-        database = directory / 'bars.sqlite3'
-        with sqlite3.connect(database) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS bars (symbol TEXT, timeframe TEXT, clock REAL, body TEXT, PRIMARY KEY(symbol,timeframe,clock))')
-            for chunk in task['packet'].get('dataChunks', []):
-                path = directory / (chunk['sha256'] + '.json')
-                data = path.read_bytes() if path.exists() else None
-                if data is None or hashlib.sha256(data).hexdigest() != chunk['sha256']:
-                    response = await self.http.get(f"/strategy-studio/local-execution/data/{task['taskId']}/{chunk['sha256']}",
-                        headers={'Authorization': 'Bearer ' + installation(self.directory)['credential'], 'X-Local-Lease-Id': task['leaseId']})
-                    response.raise_for_status()
-                    data = response.content
-                    if len(data) != chunk['sizeBytes'] or hashlib.sha256(data).hexdigest() != chunk['sha256']:
-                        raise ValueError('LOCAL_DATA_CHECKSUM_MISMATCH')
-                    path.write_bytes(data)
-                rows = json.loads(data)
-                if len(rows) != chunk['rows']:
-                    raise ValueError('LOCAL_DATA_ROW_COUNT_MISMATCH')
-                from datetime import datetime
-                for row in rows:
-                    timestamp = datetime.fromisoformat(str(row['timestamp']).replace('Z', '+00:00')).timestamp()
-                    encoded = json.dumps(row, sort_keys=True)
-                    previous = db.execute('SELECT body FROM bars WHERE symbol=? AND timeframe=? AND clock=?',
-                        (chunk['symbol'], chunk['timeframe'], timestamp)).fetchone()
-                    if previous and previous[0] != encoded:
-                        raise ValueError('LOCAL_DATA_CONFLICTING_DUPLICATE')
-                    db.execute('INSERT OR IGNORE INTO bars VALUES (?,?,?,?)',
-                        (chunk['symbol'], chunk['timeframe'], timestamp, encoded))
-            db.commit()
-        return database
 
     async def execute(self, task):
         if task['packet'].get('researchExecution'):
@@ -245,7 +216,9 @@ class Connector:
             if not isinstance(result, dict) or not ('text' in result or 'json_payload' in result):
                 raise ValueError('AGENT_OUTPUT_CONTRACT_INVALID')
             return result
-        database = await self.prepare_data(task, directory)
+        if packet.get('dataChunks'):
+            raise ValueError('LOCAL_MARKET_DATA_RETRY_REQUIRED: Retry this older task to use your local data.')
+        database = directory / 'bars.sqlite3'  # Legacy argument; user-data tasks read Parquet directly.
         atomic_json(directory / 'packet.json', packet)
         await self.supervise(task, [sys.executable, '-m', 'strategy_studio_service.local_native_worker',
             str(directory / 'packet.json'), str(database), str(directory / 'result.json'), str(self.lease_file(task))], directory)
