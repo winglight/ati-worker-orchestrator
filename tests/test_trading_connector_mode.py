@@ -1,5 +1,7 @@
 import asyncio
 import json
+import stat
+from pathlib import Path
 
 import pytest
 
@@ -105,3 +107,28 @@ def test_grant_authorization_remains_server_enforced(tmp_path, monkeypatch):
     assert json.loads((tmp_path / "trading/runtime-grant.json").read_text()) == {
         "status": "revoked"
     }
+
+
+def test_research_lease_is_readable_when_atomically_published(tmp_path, monkeypatch):
+    monkeypatch.setenv("ATI_LOCAL_LEASE_ROOT", str(tmp_path / "leases"))
+    replace = Path.replace
+
+    def check_readable_before_replace(source, target):
+        if target.parent == tmp_path / "leases":
+            assert stat.S_IMODE(source.stat().st_mode) == 0o644
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", check_readable_before_replace)
+
+    async def scenario():
+        connector = module.Connector("http://testserver", tmp_path)
+        task = {"taskId": "test-lease"}
+        try:
+            connector.save_lease(task, 100)
+            connector.save_lease(task, 120)
+            assert json.loads(connector.lease_file(task).read_text())["deadline"] == 120
+            assert stat.S_IMODE((tmp_path / "installation.json").stat().st_mode) == 0o600
+        finally:
+            await connector.http.aclose()
+
+    asyncio.run(scenario())
