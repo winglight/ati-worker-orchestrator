@@ -201,6 +201,10 @@ class Connector:
             # A failed presence heartbeat cannot revoke a successful task renew.
             try:
                 await self.post('heartbeat', {'components': components})
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in {401, 403}:
+                    execution.cancel()
+                    raise RuntimeError('LOCAL_EXECUTION_AUTHORIZATION_REVOKED') from exc
             except httpx.HTTPError:
                 pass
 

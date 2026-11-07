@@ -53,11 +53,34 @@ async def test_native_subprocess_has_no_second_http_renewer(tmp_path,monkeypatch
     import sys
     from pathlib import Path
     monkeypatch.setenv('PYTHONPATH',str(Path(__file__).resolve().parents[1]/'src'))
-    c=Connector('http://testserver',tmp_path,component='AGENT')
-    task={'taskId':'task','leaseId':'lease','leaseExpiresAt':time.time()+90,'kind':'AI'}
-    c.save_lease(task,task['leaseExpiresAt']);c.post=AsyncMock(side_effect=AssertionError('second renewer'))
+    c=Connector('http://testserver',tmp_path,component='AGENT');base=time.time()
+    task={'taskId':'task','leaseId':'lease','leaseExpiresAt':base+90,'kind':'AI'}
+    # Reproduce the incident: the outer renewer has published a valid new
+    # deadline, but the old supervisor still holds its original deadline.
+    c.save_lease(task,base+200);c.post=AsyncMock(side_effect=httpx.ReadTimeout('renew temporarily unavailable'))
+    async def stale_wait(*args,**kwargs):return set(),set()
+    monkeypatch.setattr(asyncio,'wait',stale_wait)
+    monkeypatch.setattr(time,'time',lambda:base+95)
     directory=tmp_path/'task';directory.mkdir()
     try:
         raw=await c.supervise(task,[sys.executable,'-c','print("ok")'],directory)
         assert raw.strip()==b'ok';c.post.assert_not_awaited()
+    finally:await c.http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_explicit_presence_authorization_revocation_is_not_ignored(tmp_path):
+    c=Connector('http://testserver',tmp_path);future=asyncio.get_running_loop().create_future()
+    task={'taskId':'task','leaseId':'lease','leaseExpiresAt':90}
+    async def sleep(_):pass
+    async def post(path,body):
+        if path=='heartbeat':
+            request=httpx.Request('POST','http://testserver/heartbeat')
+            raise httpx.HTTPStatusError('revoked',request=request,response=httpx.Response(403,request=request))
+        return {'leaseExpiresAt':200}
+    c.post=post
+    try:
+        with pytest.raises(RuntimeError,match='AUTHORIZATION_REVOKED'):
+            await c.maintain_task_lease(task,future,{},clock=lambda:20,sleep=sleep)
+        assert future.cancelled()
     finally:await c.http.aclose()
