@@ -97,7 +97,37 @@ Studio subscriptions, software commercial licenses and metered resources are sep
 These are planned directions, not completed features or dated commitments. Task completion and historical validation do not guarantee future trading performance.
 
 
-### Local research concurrency
+### Local research container pool (default installer)
+
+The installer now runs one lightweight credential-owning Connector and **N
+research-executor containers**, each executing at most one task. N is the smaller
+of the current membership grant and the configured total Docker CPU/memory
+budget. There is one additional coordination container, so total containers are
+N + 1. No executor receives the installation identity or Docker socket; its
+native subprocess has a private workspace and no access to the root-only spool.
+The coordinator never loads user strategy code in pool mode.
+
+`ATI_RESEARCH_EXECUTION_MODE=pool`, `ATI_RESEARCH_POOL_SIZE=N` and
+`ATI_RESEARCH_POOL_ROOT=/var/lib/ati-pool` select the protocol. The executor entry
+point is `python -m worker_orchestrator.local_pool_executor --pool-root ...`.
+`local_connector capacity` makes an authenticated, read-only membership query;
+it does not register components or claim tasks. Install/upgrade reconciles the
+physical container count. Membership reductions are enforced on every claim
+immediately; rerun the installer to resize containers after a plan change.
+
+Only live executor heartbeats contribute local capacity. Atomic claim markers
+prevent duplicate execution. Each task attempt has a separate lease and receipt.
+Cancellation is irreversible for that attempt, independent of concurrent lease
+renewals. The executor mirrors a root-owned local lease with a two-second upper
+bound, so the child watchdog also fences work when its supervisor disappears.
+Completed transport scratch is removed only after Cloud acknowledges the result.
+A crashed executor causes a technical task failure, not automatic duplicate
+computation. Restart retains the coordinator's durable outbox.
+
+### Legacy in-container research concurrency
+
+Direct Connector installations without pool mode retain this compatible path;
+the standard multi-container installer does not use these per-container slots.
 
 A single RESEARCH Connector can supervise multiple independent task processes.
 The server authorizes the effective concurrency from the current membership and

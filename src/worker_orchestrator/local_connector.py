@@ -90,7 +90,16 @@ def installation(directory):
 
 
 class Connector:
-    def __init__(self, gateway, state_dir, *, component="RESEARCH", agent_command=None):
+    def __init__(
+        self,
+        gateway,
+        state_dir,
+        *,
+        component="RESEARCH",
+        agent_command=None,
+        enable_pool=True,
+        read_only_identity=False,
+    ):
         parsed = urlsplit(gateway)
         if parsed.scheme != "https" and not (
             parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "testserver"}
@@ -100,11 +109,30 @@ class Connector:
             raise ValueError("INVALID_GATEWAY_URL")
         self.gateway = gateway.rstrip("/")
         self.directory = Path(state_dir)
-        self.identity = installation(state_dir)
+        self.identity = (
+            json.loads((self.directory / "installation.json").read_text())
+            if read_only_identity
+            else installation(state_dir)
+        )
         self.component = component
         self.agent_command = agent_command
         self.http = httpx.AsyncClient(base_url=self.gateway, timeout=30)
-        self.max_parallel = research_capacity() if component == "RESEARCH" else 1
+        self.pool_root = None
+        if (
+            enable_pool
+            and component == "RESEARCH"
+            and os.environ.get("ATI_RESEARCH_EXECUTION_MODE") == "pool"
+        ):
+            from .local_pool import prepare_pool
+
+            if os.geteuid() != 0:
+                raise ValueError("LOCAL_POOL_COORDINATOR_REQUIRES_ROOT")
+            self.pool_root = prepare_pool(
+                os.environ.get("ATI_RESEARCH_POOL_ROOT", "/var/lib/ati-pool")
+            )
+            self.max_parallel = max(1, min(32, int(os.environ.get("ATI_RESEARCH_POOL_SIZE", "1"))))
+        else:
+            self.max_parallel = research_capacity() if component == "RESEARCH" else 1
         self.active = {}
         self.task_root = Path(
             os.environ.get(
@@ -121,6 +149,10 @@ class Connector:
         return self.task_root / task["taskId"] / str(task["attempt"])
 
     def lease_file(self, task):
+        if self.pool_root is not None:
+            from .local_pool import task_key
+
+            return self.pool_root / "leases" / (task_key(task) + ".json")
         return self.lease_root / (task["taskId"] + ".json")
 
     def save_lease(self, task, deadline):
@@ -347,6 +379,10 @@ class Connector:
             != task["packetHash"]
         ):
             raise ValueError("LOCAL_PACKET_CHECKSUM_MISMATCH")
+        if self.pool_root is not None and task["kind"] != "AI":
+            from .local_pool import dispatch
+
+            return await dispatch(self.pool_root, task)
         if task["kind"] == "AI":
             if not self.agent_command:
                 raise ValueError("USER_AGENT_ADAPTER_REQUIRED")
@@ -431,7 +467,8 @@ class Connector:
             if path.stem in self.active:
                 continue
             try:
-                await self.publish_result(path.stem, json.loads(path.read_text()))
+                receipt = json.loads(path.read_text())
+                await self.publish_result(path.stem, receipt)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code not in {404, 409}:
                     raise
@@ -440,6 +477,10 @@ class Connector:
                 path.replace(destination / path.name)
             else:
                 path.unlink()
+                if self.pool_root is not None:
+                    from .local_pool import acknowledge
+
+                    acknowledge(self.pool_root, receipt["leaseId"])
 
     async def handle_task(self, task, components):
         result, error = None, None
@@ -466,6 +507,10 @@ class Connector:
             receipt,
         )
         await self.publish_result(task["taskId"], receipt)
+        if self.pool_root is not None:
+            from .local_pool import acknowledge
+
+            acknowledge(self.pool_root, task["leaseId"])
         (
             self.directory / (self.component.lower() + "-outbox") / (task["taskId"] + ".json")
         ).unlink()
@@ -512,6 +557,10 @@ class Connector:
                         .get("maxParallel", 1)
                     )
                     limit = max(0, min(self.max_parallel, int(granted)))
+                    if self.pool_root is not None:
+                        from .local_pool import live_capacity
+
+                        limit = min(limit, live_capacity(self.pool_root, self.max_parallel))
                     try:
                         await self.trading_grant()
                     except httpx.HTTPStatusError as exc:
@@ -555,7 +604,7 @@ class Connector:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["connect", "run", "status"])
+    parser.add_argument("action", choices=["connect", "run", "status", "capacity"])
     parser.add_argument("--gateway", required=True)
     parser.add_argument("--state-dir", required=True)
     parser.add_argument("--component", choices=["RESEARCH", "AGENT", "TRADING"], default="RESEARCH")
@@ -573,11 +622,15 @@ def main():
     options = parser.parse_args()
 
     async def invoke():
+        running = asyncio.current_task()
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, running.cancel)
         connector = Connector(
             options.gateway,
             options.state_dir,
             component=options.component,
             agent_command=options.agent_command,
+            enable_pool=options.action == "run",
+            read_only_identity=options.action == "capacity",
         )
         try:
             if options.action == "connect":
@@ -596,6 +649,23 @@ def main():
                     connector.identity["proof"] = secrets.token_urlsafe(48)
                     atomic_json(connector.directory / "installation.json", connector.identity)
                 await connector.connect(open_browser=not options.no_browser)
+            elif options.action == "capacity":
+                if not connector.identity.get("credential"):
+                    raise RuntimeError("ENVIRONMENT_NOT_CONNECTED")
+                response = await connector.http.get(
+                    "/cloud/local-execution/capacity",
+                    headers={"Authorization": "Bearer " + connector.identity["credential"]},
+                )
+                response.raise_for_status()
+                value = response.json()
+                print(
+                    json.dumps(
+                        {
+                            "membershipMaxParallel": int(value["membershipMaxParallel"]),
+                            "protocolMaxParallel": int(value["protocolMaxParallel"]),
+                        }
+                    )
+                )
             elif options.action == "run":
                 await connector.run()
             else:
