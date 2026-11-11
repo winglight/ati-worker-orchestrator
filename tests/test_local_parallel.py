@@ -213,3 +213,42 @@ async def test_outbox_recovery_skips_live_publication(tmp_path):
         assert not path.exists()
     finally:
         await c.http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_research_slots_drop_to_distinct_unprivileged_uids(tmp_path, monkeypatch):
+    monkeypatch.setattr(m.os, "geteuid", lambda: 0)
+    monkeypatch.setenv("ATI_RESEARCH_EXECUTOR_UID", "65534")
+    monkeypatch.setenv("ATI_RESEARCH_MAX_PARALLEL", "2")
+    c = m.Connector("http://testserver", tmp_path)
+    owners, spawned = [], []
+    monkeypatch.setattr(m.os, "chown", lambda path, uid, gid: owners.append((path, uid, gid)))
+    monkeypatch.setattr(m.os, "killpg", lambda *_: None)
+
+    class Process:
+        returncode = 0
+        pid = 1000000000
+
+        async def communicate(self, _):
+            await asyncio.sleep(0)
+            return b"ok", b""
+
+    async def spawn(*args, **kwargs):
+        spawned.append(kwargs)
+        return Process()
+
+    monkeypatch.setattr(m.asyncio, "create_subprocess_exec", spawn)
+    tasks = [{"taskId": str(i), "attempt": 1, "kind": "BACKTEST", "_slot": i} for i in range(2)]
+    try:
+        for task in tasks:
+            c.task_directory(task).mkdir(parents=True, mode=0o700)
+        await asyncio.gather(
+            *(c.supervise(task, ["unused"], c.task_directory(task)) for task in tasks)
+        )
+        assert [args["user"] for args in spawned] == [65534, 65535]
+        assert [args["group"] for args in spawned] == [65534, 65535]
+        assert all(args["extra_groups"] == [] and args["start_new_session"] for args in spawned)
+        assert {uid for _, uid, _ in owners} == {65534, 65535}
+        assert all(c.task_directory(task).stat().st_mode & 0o777 == 0o700 for task in tasks)
+    finally:
+        await c.http.aclose()
