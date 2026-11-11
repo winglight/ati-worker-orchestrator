@@ -497,7 +497,7 @@ class Connector:
             error = str(exc)[:2000]
         finally:
             watcher.cancel()
-            if not execution.done():
+            if not execution.done() and not execution.cancelling():
                 execution.cancel()
             await asyncio.gather(watcher, execution, return_exceptions=True)
         # Durable outbox: retain exact receipt after uncertain delivery.

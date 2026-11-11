@@ -305,3 +305,32 @@ def test_capacity_cli_only_reads_authorization(tmp_path, monkeypatch, capsys):
     assert (identity / "installation.json").read_text() == original
     assert not (identity / ".identity.lock").exists()
     assert not (tmp_path / "pool").exists()
+
+
+@pytest.mark.asyncio
+async def test_lease_loss_does_not_interrupt_process_cleanup_with_second_cancel(
+    tmp_path, root_mode
+):
+    root = prepare_pool(tmp_path / "pool")
+    worker = PoolExecutor(root, tmp_path / "private")
+    value = task(1)
+    key = enqueue(root, value)
+    value = worker.claim()
+    entered, cleaning, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def execute(task):
+        entered.set()
+        try:
+            await asyncio.sleep(100)
+        finally:
+            cleaning.set()
+            await asyncio.sleep(0.1)
+            cleaned.set()
+
+    worker.execute = execute
+    run = asyncio.create_task(worker.handle(value))
+    await entered.wait()
+    atomic_json(root / "cancelled" / (key + ".json"), {})
+    await asyncio.wait_for(run, 2)
+    assert cleaning.is_set() and cleaned.is_set()
+    assert (root / "results" / (key + ".json")).exists()

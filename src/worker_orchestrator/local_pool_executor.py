@@ -146,7 +146,7 @@ class PoolExecutor:
             raise
         finally:
             watcher.cancel()
-            if not execution.done():
+            if not execution.done() and not execution.cancelling():
                 execution.cancel()
             await asyncio.gather(watcher, execution, return_exceptions=True)
             # Receipt appears only after its process group is fully reaped.
