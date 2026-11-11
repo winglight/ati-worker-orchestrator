@@ -95,3 +95,29 @@ Studio subscriptions, software commercial licenses and metered resources are sep
 - [ ] Publish bilingual integration examples and installation / upgrade videos.
 
 These are planned directions, not completed features or dated commitments. Task completion and historical validation do not guarantee future trading performance.
+
+
+### Local research concurrency
+
+A single RESEARCH Connector can supervise multiple independent task processes.
+The server authorizes the effective concurrency from the current membership and
+atomically limits all active research leases for the user across devices. The
+Connector never treats its advertised capacity as an entitlement. Older servers
+without the concurrency handshake retain serial execution.
+
+`ATI_RESEARCH_MAX_PARALLEL=auto` uses CPU affinity/cgroup CPU quota and the smaller
+of physical/cgroup memory, reserving 256 MiB for the Connector. Each task budgets
+`ATI_RESEARCH_MEMORY_PER_TASK_MB=1536` by default; raise this for large datasets.
+This budget is admission control, not a per-process memory guarantee. The Docker
+memory/CPU limits remain the hard aggregate ceiling. Capacity is at least one
+and at most 32; an explicit positive MAX_PARALLEL further lowers the ceiling.
+The standard 2 CPU / 4 GiB container allows up to two tasks if membership allows.
+Non-root execution remains serial because it cannot isolate task UIDs.
+
+Each research slot uses a different unprivileged UID, a task/attempt directory,
+independent process group and lease renewer. Cancel/lease loss stops only that
+process group; daemon shutdown stops all groups before freeing slots. A component
+file lock prevents duplicate claim loops for the same installation, and repeated
+claim deliveries never launch an already active task ID again. Membership
+reductions stop new admissions until existing work drains (or the server revokes
+its lease); completed results retain independent durable outbox receipts.
