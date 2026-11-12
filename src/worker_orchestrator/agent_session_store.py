@@ -33,9 +33,22 @@ class SessionJournal:
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
           owner TEXT NOT NULL,session_id TEXT NOT NULL,payload TEXT NOT NULL,created REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS acks(peer TEXT PRIMARY KEY,seq INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS expired_requests(token TEXT PRIMARY KEY);
+        CREATE INDEX IF NOT EXISTS completed_native_turn ON events(owner,session_id,json_extract(payload,'$.params.turn.id')) WHERE json_extract(payload,'$.method')='turn/completed';
         ''')
+        if 'native_model' not in {row['name'] for row in self.db.execute('PRAGMA table_info(sessions)')}:
+            self.db.execute('ALTER TABLE sessions ADD COLUMN native_model TEXT')
         # A process crash cannot prove whether an already-sent mutation happened.
         self.db.execute("UPDATE commands SET state='outcome_unknown' WHERE state='started'")
+        # Approval tokens belong to one process incarnation. Preserve the old
+        # request as history and append an explicit expiration, never reapprove.
+        rows=self.db.execute("SELECT owner,session_id,payload FROM events WHERE json_extract(payload,'$.atiRequestToken') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM expired_requests x WHERE x.token=json_extract(events.payload,'$.atiRequestToken'))")
+        for row in rows:
+            packet=json.loads(row['payload']);token=packet['atiRequestToken']
+            changed=self.db.execute('INSERT OR IGNORE INTO expired_requests VALUES (?)',(token,))
+            if changed.rowcount:
+                expired=dict(method='ati/requestExpired',params=dict(requestToken=token,reasonCode='AGENT_PROCESS_RESTARTED',threadId=packet.get('params',{}).get('threadId')))
+                self.db.execute('INSERT INTO events(owner,session_id,payload,created) VALUES (?,?,?,?)',(row['owner'],row['session_id'],canonical(expired),time.time()))
 
     def close(self):self.db.close()
 
@@ -55,7 +68,7 @@ class SessionJournal:
             else:
                 session=self.db.execute('SELECT epoch FROM sessions WHERE owner=? AND id=?',(owner,identity)).fetchone()
                 if session is None:
-                    if command['method']!='session.create' or epoch!=1:raise SessionProtocolError('AGENT_SESSION_NOT_FOUND')
+                    if command['method'] not in {'session.create','writer.takeover'} or epoch!=1:raise SessionProtocolError('AGENT_SESSION_NOT_FOUND')
                     self.db.execute('INSERT INTO sessions(owner,id,epoch) VALUES (?,?,?)',(owner,identity,epoch))
                 elif session['epoch']!=epoch:
                     raise SessionProtocolError('AGENT_WRITER_FENCED')
@@ -75,9 +88,13 @@ class SessionJournal:
         changed=self.db.execute('UPDATE sessions SET epoch=? WHERE owner=? AND id=? AND epoch=?',(next_epoch,owner,identity,expected))
         if changed.rowcount!=1:raise SessionProtocolError('AGENT_WRITER_FENCED')
 
-    def bind(self,owner,identity,native):
-        self.db.execute('UPDATE sessions SET native_id=? WHERE owner=? AND id=? AND native_id IS NULL',(native,owner,identity))
+    def bind(self,owner,identity,native,model=None):
+        self.db.execute('UPDATE sessions SET native_id=?,native_model=? WHERE owner=? AND id=? AND native_id IS NULL',(native,model,owner,identity))
         if self.session(owner,identity)['native_id']!=native:raise SessionProtocolError('AGENT_NATIVE_ID_CHANGED')
+
+    def bind_turn(self,owner,identity,turn):
+        completed=self.db.execute("SELECT 1 FROM events WHERE owner=? AND session_id=? AND json_extract(payload,'$.method')='turn/completed' AND json_extract(payload,'$.params.turn.id')=? LIMIT 1",(owner,identity,turn)).fetchone()
+        self.db.execute('UPDATE sessions SET active_turn=? WHERE owner=? AND id=?',(None if completed else turn,owner,identity))
 
     def event(self,native,packet):
         row=self.db.execute('SELECT owner,id FROM sessions WHERE native_id=?',(native,)).fetchone()

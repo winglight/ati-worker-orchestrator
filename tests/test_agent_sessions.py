@@ -8,7 +8,7 @@ class Native:
     def __init__(self):self.closed=False;self.calls=[];self.events=asyncio.Queue();self.replies=[]
     async def call(self,method,params):
         self.calls.append((method,params))
-        if method=='thread/start':return {'thread':{'id':'native-thread-from-peer'}}
+        if method=='thread/start':return {'thread':{'id':'native-thread-from-peer'},'model':'fixture-native-model'}
         if method=='thread/read':return {'thread':{'id':params['threadId'],'turns':[{'id':'native-turn','status':'completed','items':[{'type':'reasoning','text':'never project this'}]}]}}
         if method=='turn/start':return {'turn':{'id':'native-turn','status':'inProgress'}}
         return {}
@@ -29,6 +29,7 @@ def test_native_mapping_restart_command_dedup_writer_fencing_and_owner_isolation
         await runtime.start()
         created=await runtime.execute('owner',command('session.create'))
         assert created['result']['nativeSessionId']=='native-thread-from-peer'
+        assert created['result']['nativeModel']=='fixture-native-model'
         assert created==await runtime.execute('owner',command('session.create'))
         assert len(peer.calls)==1 and peer.calls[0][1]['ephemeral'] is False
         assert 'disable' not in str(peer.calls[0][1]).lower()
@@ -61,6 +62,32 @@ def test_native_mapping_restart_command_dedup_writer_fencing_and_owner_isolation
         assert runtime.capabilities()['durableScheduler'] is False
         assert runtime.capabilities()['attachExisting'] is False
         await runtime.close();store.close()
+    asyncio.run(check())
+
+
+def test_empty_session_takeover_native_model_plan_mode_and_expired_approval_are_explicit(tmp_path):
+    async def check():
+        path=tmp_path/'journal.db';store=SessionJournal(path);peer=Native()
+        async def start():return peer
+        runtime=NativeSessionRuntime(store,tmp_path/'workspace',start_client=start);await runtime.start()
+        assert (await runtime.execute('owner',command('writer.takeover','first-takeover',params={'nextEpoch':2})))['state']=='completed'
+        await runtime.execute('owner',command('session.create','create',epoch=2))
+        await runtime.execute('owner',command('turn.start','plan',epoch=2,params={'text':'Synthetic planning request','mode':'plan'}))
+        request=peer.calls[-1][1]
+        assert request['collaborationMode']==dict(mode='plan',settings=dict(model='fixture-native-model',developer_instructions=None))
+        # A fast terminal notification can arrive before the turn/start receipt.
+        store.event('native-thread-from-peer',dict(method='turn/completed',params={'threadId':'native-thread-from-peer','turn':{'id':'already-completed'}}))
+        store.bind_turn('owner','owned-session','already-completed')
+        assert store.session('owner','owned-session')['active_turn'] is None
+        packet=dict(id=7,atiRequestToken='obsolete-token',method='item/commandExecution/requestApproval',params={'threadId':'native-thread-from-peer'})
+        store.event('native-thread-from-peer',packet)
+        await runtime.close();store.close()
+        restored=SessionJournal(path)
+        assert restored.events('owner','owned-session',0)[-1]['payload']['method']=='ati/requestExpired'
+        count=len(restored.events('owner','owned-session',0));restored.close()
+        restored=SessionJournal(path)
+        assert len(restored.events('owner','owned-session',0))==count
+        restored.close()
     asyncio.run(check())
 
 
