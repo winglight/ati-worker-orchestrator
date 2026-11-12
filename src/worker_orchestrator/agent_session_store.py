@@ -99,9 +99,13 @@ class SessionJournal:
     def event(self,native,packet):
         row=self.db.execute('SELECT owner,id FROM sessions WHERE native_id=?',(native,)).fetchone()
         if row is None:return None
+        return self.append_event(row['owner'],row['id'],packet)
+
+    def append_event(self,owner,identity,packet):
+        self.session(owner,identity)
         encoded=canonical(packet)
         if len(encoded.encode())>2*1024*1024:raise SessionProtocolError('AGENT_EVENT_TOO_LARGE')
-        cursor=self.db.execute('INSERT INTO events(owner,session_id,payload,created) VALUES (?,?,?,?)',(row['owner'],row['id'],encoded,time.time()))
+        cursor=self.db.execute('INSERT INTO events(owner,session_id,payload,created) VALUES (?,?,?,?)',(owner,identity,encoded,time.time()))
         return cursor.lastrowid
 
     def events(self,owner,identity,after,limit=100):

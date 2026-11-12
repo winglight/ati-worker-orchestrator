@@ -64,8 +64,9 @@ class NativeSessionRuntime:
                 receipt=dict(state='completed',result=result)
             except AgentOutcomeUnknown:
                 receipt=dict(state='outcome_unknown',result={'code':'AGENT_OUTCOME_UNKNOWN'})
-            except (AgentProtocolError,SessionProtocolError):
-                receipt=dict(state='rejected',result={'code':'AGENT_NATIVE_REQUEST_REJECTED'})
+            except (AgentProtocolError,SessionProtocolError) as error:
+                code=str(error) if isinstance(error,SessionProtocolError) and re.fullmatch(r'AGENT_[A-Z0-9_]{1,80}',str(error)) else 'AGENT_NATIVE_REQUEST_REJECTED'
+                receipt=dict(state='rejected',result={'code':code})
             except BaseException:
                 self.journal.finish(owner,identity,request_id,state='outcome_unknown',result={'code':'AGENT_OUTCOME_UNKNOWN'})
                 raise
