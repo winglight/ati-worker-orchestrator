@@ -32,7 +32,10 @@ def attach_images(value, directory, arguments, *, depth=0):
         path.write_bytes(content)
         arguments.extend(['--image', str(path)])
         return str(path)
-    if isinstance(value, str) and value[:1] in {'{', '['}:
+    # Text-only frozen contracts can contain deeply nested JSON schemas. They
+    # are prompts, not image trees: preserve them verbatim instead of applying
+    # the image traversal depth limit to the embedded schema.
+    if isinstance(value, str) and value[:1] in {'{', '['} and 'data:image/' in value:
         try:
             parsed = json.loads(value)
         except ValueError:
