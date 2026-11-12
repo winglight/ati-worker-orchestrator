@@ -38,7 +38,7 @@ class CodexSessionClient:
         self.reader = asyncio.create_task(self._read())
 
     @classmethod
-    async def start(cls, *, cwd: str, command: Sequence[str] | None = None):
+    async def start(cls, *, cwd: str, command: Sequence[str] | None = None, experimental: bool = False):
         # command injection is reserved for process-level contract tests.
         process = await asyncio.create_subprocess_exec(
             *(command or ['codex', 'app-server', '--listen', 'stdio://']), cwd=cwd,
@@ -46,8 +46,10 @@ class CodexSessionClient:
             stderr=asyncio.subprocess.DEVNULL, limit=2 * 1024 * 1024)
         client = cls(process)
         try:
-            client.info = await client.call('initialize', {'clientInfo': {
-                'name': 'ati_trading_system', 'title': 'ATI Trading System', 'version': '0.2.0'}}, timeout=30)
+            initialize={'clientInfo': {'name': 'ati_trading_system', 'title': 'ATI Trading System', 'version': '0.2.0'}}
+            if experimental:
+                initialize['capabilities']={'experimentalApi':True}
+            client.info = await client.call('initialize', initialize, timeout=30)
             await client._send({'method': 'initialized', 'params': {}})
             return client
         except BaseException:
