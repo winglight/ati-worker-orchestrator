@@ -49,3 +49,33 @@ reject direct shell-command RPC outside a native turn.
 
 The smoke test is opt-in (`ATI_NATIVE_CODEX_POC=1`) and container-only. It must not
 be included in default unit tests or run with a trading workspace mounted.
+
+## Durable runtime verification (2026-11-12)
+
+`tools/native_agent_runtime_poc.py` repeats the native tests through
+`NativeSessionRuntime` and its SQLite protocol journal, using the packaged
+client inside `ati-local-agent:codex-arm64-54c6dcf93b2e1ca5` (client source
+`6a694dc77650`). All eight checks passed with Codex CLI 0.160.0 and the
+server-returned model `gpt-6.1-sol`: first/multiple turns, native shell result,
+exact once approval, native structured user input in plan mode, interruption,
+same native ID and preserved context after restarting the runtime process.
+The approval fixture explicitly selects native `untrusted`/`read-only` policy
+for its synthetic file; the installed session default remains `on-request`
+and a container-owned writable workspace.
+
+Actual native session: `01a1cdac-3e1d-74a2-a442-2a513f52fd38`.
+Actual turn IDs:
+
+- `01a1cdac-46e9-7543-9aa0-a178b8a62b61`
+- `01a1cdac-6495-7fe1-8ded-0b6065bd39d3`
+- `01a1cdac-6eef-7de1-b8b7-42826d46b52a`
+- `01a1cdac-9998-7bf0-a6f8-010340c50170`
+- `01a1cdac-b11a-7fe1-b213-98fd6bcc7945` (interrupted)
+- `01a1cdac-be44-7e12-854f-cc759cca6005` (after restart)
+
+The core backend additionally passed actual MariaDB + Unix socket and TLS
+WebSocket integration tests against a synthetic native peer. The WSS test
+keeps the same native session/turn, replays an offline tail, and proves one
+native turn invocation after reconnect. These transport tests do not claim
+an authenticated Claude run, production Cloud binding/signing deployment,
+existing desktop chat attachment, or a native durable scheduler.
