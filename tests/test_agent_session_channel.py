@@ -114,3 +114,38 @@ def test_sdk_product_authority_cannot_be_substituted_with_other_owner_or_peer_do
     assert verify_product(grant,binding,keys,int(time.time()))['features']['copilot'] is True
     for owner,cert,trust in [(dict(binding,userId='other'),grant,keys),(binding,dict(grant,version=2),keys),(binding,grant,{})]:
         with pytest.raises(SessionProtocolError):verify_product(cert,owner,trust,int(time.time()))
+
+
+@pytest.mark.parametrize('failure',['upgrade','certificate'])
+def test_reverse_reconnects_after_backend_or_cloud_restart(monkeypatch,failure):
+    from types import SimpleNamespace
+    import httpx
+    import websockets
+    from worker_orchestrator import agent_session_channel as module
+    async def check():
+        attempts=[];certificates=[];sent=[];delays=[]
+        class Socket:
+            async def recv(self):return '{"type":"challenge","challenge":"fresh-nonce","target":{"environmentId":"target"}}'
+            async def send(self,value):sent.append(json.loads(value))
+        class Connection:
+            async def __aenter__(self):
+                attempts.append(True)
+                if len(attempts)==1 and failure=='upgrade':
+                    raise websockets.exceptions.InvalidHandshake('updating')
+                return Socket()
+            async def __aexit__(self,*args):return False
+        async def certificate(challenge,binding):
+            certificates.append((challenge,binding))
+            if len(attempts)==1 and failure=='certificate':raise httpx.ConnectError('updating')
+            return {'fixture':'fresh-proof'}
+        async def serve(receive,send):raise asyncio.CancelledError()
+        async def reconnect(delay):delays.append(delay)
+        monkeypatch.setattr(websockets,'connect',lambda *args,**kwargs:Connection())
+        monkeypatch.setattr(module.asyncio,'sleep',reconnect)
+        channel=SimpleNamespace(certificate=certificate,runtime=SimpleNamespace(provider='codex'),serve=serve)
+        with pytest.raises(asyncio.CancelledError):await module.reverse_channel(channel,'wss://target.example/api/agent/connect')
+        assert len(attempts)==2 and delays==[2]
+        assert sent==[{'type':'deviceProof','certificate':{'fixture':'fresh-proof'},'provider':'codex'}]
+        assert len(certificates)==(1 if failure=='upgrade' else 2)
+    import json
+    asyncio.run(check())

@@ -8,6 +8,7 @@ from contextlib import suppress
 import base64
 import hashlib
 import json
+import logging
 import time
 import re
 from .agent_session_store import SessionProtocolError,canonical
@@ -157,6 +158,7 @@ async def stream_channel(channel,reader,writer):
 
 async def reverse_channel(channel,url):
     from urllib.parse import urlsplit
+    import httpx
     import websockets
     peer=urlsplit(url)
     if (peer.scheme!='wss' or not peer.hostname or peer.username or peer.password or peer.query or peer.fragment):
@@ -173,7 +175,11 @@ async def reverse_channel(channel,url):
                 await send(dict(type='deviceProof',certificate=proof,provider=channel.runtime.provider))
                 await channel.serve(receive,send)
                 failures=0
-        except (OSError,ValueError,asyncio.TimeoutError,websockets.exceptions.ConnectionClosed):
+        except (OSError,ValueError,asyncio.TimeoutError,httpx.TransportError,websockets.exceptions.WebSocketException) as error:
+            # Backend/Cloud upgrades can reject the upgrade or interrupt the
+            # certificate request. Keep the outbound task alive in both cases;
+            # never log proofs, credentials, frames, or response bodies.
+            logging.getLogger(__name__).warning('Agent reverse reconnect: %s',type(error).__name__)
             failures+=1
         # Reconnect transport only; never replay a mutating native command.
         await asyncio.sleep(min(30,2**min(failures,5)))
