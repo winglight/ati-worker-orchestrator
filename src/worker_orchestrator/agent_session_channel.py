@@ -39,8 +39,9 @@ def verify_product(envelope,binding,keys,now):
 
 
 class SessionChannel:
-    def __init__(self,runtime,certificate,public_keys):
+    def __init__(self,runtime,certificate,public_keys,*,inference=None):
         self.runtime,self.certificate,self.public_keys=runtime,certificate,public_keys
+        self.inference=inference
         self.inflight=set()
 
     async def serve(self,receive,send):
@@ -59,15 +60,16 @@ class SessionChannel:
                 try:
                     async with asyncio.timeout(15):await send(value)
                 except Exception:raise ConnectionError('AGENT_CHANNEL_CLOSED') from None
-        await write(dict(type='hello',certificate=proof,capabilities=self.runtime.capabilities()))
+        await write(dict(type='hello',certificate=proof,capabilities=dict(self.runtime.capabilities(),passiveInference=self.inference is not None)))
         async with asyncio.timeout(15):subscription=await receive()
         if not isinstance(subscription,dict) or subscription.get('type')!='subscribe':raise SessionProtocolError('AGENT_SUBSCRIPTION_REQUIRED')
         cursor=subscription.get('after',0)
         if type(cursor) is not int or cursor<0:raise SessionProtocolError('AGENT_CURSOR_INVALID')
         queue=asyncio.Queue(maxsize=1);self.runtime.listeners.add(queue)
+        inferences=set()
         async def outbox():
             nonlocal cursor
-            while time.time()<deadline:
+            while time.time()<deadline or inferences:
                 rows=self.runtime.journal.db.execute('SELECT seq,owner,session_id,payload FROM events WHERE owner LIKE ? AND seq>? ORDER BY seq LIMIT 100',(prefix+'%',cursor)).fetchall()
                 for row in rows:
                     await write(dict(type='event',sequence=row['seq'],owner=row['owner'][len(prefix):],sessionId=row['session_id'],payload=json.loads(row['payload'])))
@@ -75,7 +77,7 @@ class SessionChannel:
                 if len(rows)==100:continue
                 # Durable outbox recovery, not browser or business-state polling.
                 try:
-                    async with asyncio.timeout(min(10,max(.01,deadline-time.time()))):await queue.get()
+                    async with asyncio.timeout(min(10,max(.01,deadline-time.time())) if time.time()<deadline else 10):await queue.get()
                 except asyncio.TimeoutError:await write({'type':'heartbeat'})
         async def command(packet):
             identity=packet.get('id')
@@ -88,6 +90,24 @@ class SessionChannel:
             except (ConnectionError,OSError,asyncio.TimeoutError):pass
             except Exception:
                 with suppress(ConnectionError):await write(dict(type='receipt',id=identity,state='outcome_unknown',result={'code':'AGENT_OUTCOME_UNKNOWN'}))
+        async def infer(packet):
+            identity=packet.get('id')
+            result={'error':'LOCAL_AGENT_INVALID_RESPONSE'}
+            try:
+                messages=packet.get('messages');timeout=packet.get('timeout')
+                if (self.inference is None or not isinstance(identity,str) or not re.fullmatch(r'[a-f0-9]{32}',identity)
+                    or set(packet)!={'type','id','model','messages','timeout'} or packet['model']!=self.runtime.provider
+                    or type(timeout) is not int or not 1<=timeout<=300 or len(canonical(packet).encode())>=256000
+                    or not isinstance(messages,list) or not messages or any(not isinstance(message,dict)
+                    or set(message)!={'role','content'} or message['role'] not in {'system','user','assistant'}
+                    or not isinstance(message['content'],str) for message in messages)):
+                    raise SessionProtocolError('LOCAL_AGENT_INVALID_RESPONSE')
+                async with asyncio.timeout(timeout):result=await self.inference(packet)
+                if not isinstance(result,dict) or set(result)-{'text','error'}:result={'error':'LOCAL_AGENT_INVALID_RESPONSE'}
+                if len(canonical(result).encode())>=480000:result={'error':'LOCAL_AGENT_OUTPUT_TOO_LARGE'}
+            except asyncio.TimeoutError:result={'error':'LOCAL_AGENT_TIMEOUT'}
+            except Exception:result={'error':'LOCAL_AGENT_REQUEST_FAILED'}
+            with suppress(ConnectionError,OSError):await write(dict(type='inference.result',id=identity,result=result))
         delivery=asyncio.create_task(outbox())
         try:
             while time.time()<deadline:
@@ -96,12 +116,23 @@ class SessionChannel:
                 if packet.get('type')=='command':
                     if len(self.inflight)>=64:raise SessionProtocolError('AGENT_BACKPRESSURE')
                     task=asyncio.create_task(command(packet));self.inflight.add(task);task.add_done_callback(self.inflight.discard)
+                elif packet.get('type')=='inference':
+                    if len(self.inflight)>=64:raise SessionProtocolError('AGENT_BACKPRESSURE')
+                    task=asyncio.create_task(infer(packet));self.inflight.add(task);inferences.add(task)
+                    task.add_done_callback(self.inflight.discard);task.add_done_callback(inferences.discard)
                 elif packet.get('type')=='ack':
                     if type(packet.get('sequence')) is not int or not 0<=packet['sequence']<=cursor:raise SessionProtocolError('AGENT_ACK_INVALID')
                     self.runtime.journal.acknowledge(prefix,packet['sequence'])
                 else:raise SessionProtocolError('AGENT_FRAME_INVALID')
                 if delivery.done():await delivery
+        except asyncio.TimeoutError:
+            if time.time()<deadline:raise
         finally:
+            if time.time()>=deadline and inferences:
+                # Finish the already-authorized one-shot request while sending
+                # heartbeats; admit no further work under the expiring proof.
+                with suppress(ConnectionError,OSError):await write({'type':'draining'})
+                await asyncio.gather(*tuple(inferences),return_exceptions=True)
             delivery.cancel()
             with suppress(asyncio.CancelledError):await delivery
             self.runtime.listeners.discard(queue)

@@ -27,6 +27,54 @@ def grants():
     return binding,grant,{'fixture':public},certificate
 
 
+def test_signed_reverse_channel_serves_bounded_inference_without_native_conversation_commands(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from worker_orchestrator import agent_session_channel as module
+    clock=[time.time()]
+    monkeypatch.setattr(module,'time',SimpleNamespace(time=lambda:clock[0]))
+    async def check():
+        binding,grant,keys,certificate=grants()
+        native=Native();journal=SessionJournal(tmp_path/'inference.db')
+        async def start():return native
+        runtime=NativeSessionRuntime(journal,tmp_path/'workspace',start_client=start)
+        await runtime.start()
+        calls=[];held=asyncio.Event();begun=asyncio.Event()
+        async def infer(packet):
+            calls.append(packet)
+            if packet['messages'][0]['content']=='held':
+                begun.set();await held.wait()
+            return {'text':'{"answer":"fixture"}'}
+        channel=SessionChannel(runtime,certificate,lambda:keys,inference=infer)
+        inbox,outbox=asyncio.Queue(),asyncio.Queue()
+        await inbox.put(dict(type='hello',binding=binding,productGrant=grant,provider='codex',challenge='c'*48))
+        task=asyncio.create_task(channel.serve(inbox.get,outbox.put))
+        try:
+            hello=await asyncio.wait_for(outbox.get(),1)
+            assert hello['capabilities']['passiveInference'] is True
+            await inbox.put(dict(type='subscribe',after=0))
+            packet=dict(type='inference',id='a'*32,model='codex',messages=[dict(role='user',content='fixture')],timeout=10)
+            await inbox.put(packet)
+            reply=await asyncio.wait_for(outbox.get(),1)
+            assert reply==dict(type='inference.result',id='a'*32,result={'text':'{"answer":"fixture"}'})
+            await inbox.put(dict(packet,id='b'*32,model='claude'))
+            refused=await asyncio.wait_for(outbox.get(),1)
+            assert refused['result']['error']=='LOCAL_AGENT_REQUEST_FAILED'
+            assert calls==[packet]
+            await inbox.put(dict(packet,id='c'*32,messages=[dict(role='user',content='held')]))
+            await asyncio.wait_for(begun.wait(),1)
+            clock[0]+=91
+            await inbox.put(dict(type='ack',sequence=0))
+            assert await asyncio.wait_for(outbox.get(),1)=={'type':'draining'}
+            held.set()
+            completed=await asyncio.wait_for(outbox.get(),1)
+            assert completed['id']=='c'*32 and completed['result']['text']=='{"answer":"fixture"}'
+            await asyncio.wait_for(task,1)
+        finally:
+            task.cancel();await asyncio.gather(task,return_exceptions=True)
+            await runtime.close();journal.close()
+    asyncio.run(check())
+
+
 def test_channel_sdk_contract_delivery_and_lost_connection_do_not_repeat_native_commands(tmp_path):
     from ati_shared_sdk.common.agent_session_grants import verify_peer
     async def check():
