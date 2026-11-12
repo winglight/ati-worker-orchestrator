@@ -102,6 +102,7 @@ class CodexSessionClient:
         pending = self.approvals.get(request_id)
         if pending is None or pending['atiRequestToken'] != request_token:
             raise AgentProtocolError('AGENT_REQUEST_NOT_PENDING')
+        json.dumps(result, allow_nan=False)
         # Reserve before awaiting I/O: concurrent clicks cannot send twice.
         self.approvals.pop(request_id)
         await self._send({'id': request_id, 'result': result})
@@ -115,7 +116,11 @@ class CodexSessionClient:
                 packet = json.loads(raw)
                 if not isinstance(packet, dict):
                     raise AgentProtocolError('AGENT_INVALID_FRAME')
+                if 'id' in packet and type(packet['id']) not in (int, str):
+                    raise AgentProtocolError('AGENT_INVALID_FRAME')
                 if 'method' in packet:
+                    if not isinstance(packet['method'], str) or not isinstance(packet.get('params', {}), dict):
+                        raise AgentProtocolError('AGENT_INVALID_FRAME')
                     if 'id' in packet:
                         identity = packet['id']
                         if type(identity) not in (int, str) or identity in self.approvals:
@@ -135,7 +140,7 @@ class CodexSessionClient:
                             future.set_exception(AgentProtocolError('AGENT_NATIVE_REQUEST_FAILED'))
                         else:
                             future.set_result(packet.get('result'))
-        except (ValueError, asyncio.QueueFull, AgentProtocolError):
+        except (ValueError, TypeError, asyncio.QueueFull, AgentProtocolError):
             pass  # exact malformed payloads may contain secrets; do not log
         finally:
             self.closed = True

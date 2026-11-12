@@ -41,3 +41,17 @@ def test_native_session_requests_and_bidirectional_approvals(tmp_path):
         finally:
             await client.close()
     asyncio.run(scenario())
+
+
+def test_malformed_native_response_resolves_waiters_as_unknown(tmp_path):
+    peer = PEER.replace("if p.get('method')=='turn/start':", "if p.get('method')=='thread/read':\n  print(json.dumps({'id':{},'result':{}}),flush=True)\n  continue\n if p.get('method')=='turn/start':")
+    async def scenario():
+        client = await CodexSessionClient.start(cwd=str(tmp_path), command=[sys.executable, '-u', '-c', peer])
+        try:
+            with pytest.raises(AgentOutcomeUnknown):
+                await client.call('thread/read', {}, timeout=1)
+            with pytest.raises(AgentOutcomeUnknown):
+                await client.next_event()
+        finally:
+            await client.close()
+    asyncio.run(scenario())
