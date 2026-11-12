@@ -60,7 +60,9 @@ class SessionChannel:
                     async with asyncio.timeout(15):await send(value)
                 except Exception:raise ConnectionError('AGENT_CHANNEL_CLOSED') from None
         await write(dict(type='hello',certificate=proof,capabilities=self.runtime.capabilities()))
-        cursor=hello.get('after',0)
+        async with asyncio.timeout(15):subscription=await receive()
+        if not isinstance(subscription,dict) or subscription.get('type')!='subscribe':raise SessionProtocolError('AGENT_SUBSCRIPTION_REQUIRED')
+        cursor=subscription.get('after',0)
         if type(cursor) is not int or cursor<0:raise SessionProtocolError('AGENT_CURSOR_INVALID')
         queue=asyncio.Queue(maxsize=1);self.runtime.listeners.add(queue)
         async def outbox():
@@ -134,6 +136,10 @@ async def reverse_channel(channel,url):
             async with websockets.connect(url,max_size=512000,open_timeout=15,ping_interval=20,ping_timeout=20) as socket:
                 async def receive():return json.loads(await socket.recv())
                 async def send(value):await socket.send(canonical(value))
+                async with asyncio.timeout(15):challenge=await receive()
+                if not isinstance(challenge,dict) or challenge.get('type')!='challenge':raise SessionProtocolError('AGENT_HANDSHAKE_INVALID')
+                proof=await channel.certificate(challenge['challenge'],challenge['target'])
+                await send(dict(type='deviceProof',certificate=proof,provider=channel.runtime.provider))
                 await channel.serve(receive,send)
                 failures=0
         except (OSError,ValueError,asyncio.TimeoutError,websockets.exceptions.ConnectionClosed):

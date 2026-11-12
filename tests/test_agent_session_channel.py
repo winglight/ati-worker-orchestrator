@@ -42,6 +42,7 @@ def test_channel_sdk_contract_delivery_and_lost_connection_do_not_repeat_native_
         await inbox.put(hello);task=asyncio.create_task(channel.serve(receive,send))
         response=await asyncio.wait_for(outbox.get(),1)
         assert verify_peer(response['certificate'],public_keys=keys,binding=binding,challenge='c'*48)['agentInstallationId']=='device'
+        await inbox.put({'type':'subscribe','after':0})
         owner='a'*64
         packet=dict(type='command',id='create',owner=owner,command=command('session.create'))
         await inbox.put(packet)

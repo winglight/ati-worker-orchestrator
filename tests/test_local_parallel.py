@@ -106,7 +106,7 @@ async def test_second_daemon_cannot_claim(tmp_path):
 
 def test_capacity_respects_cgroup_memory_cpu_and_config(monkeypatch):
     monkeypatch.setattr(m.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(m.os, "sched_getaffinity", lambda _: set(range(16)))
+    monkeypatch.setattr(m.os, "sched_getaffinity", lambda _: set(range(16)), raising=False)
     monkeypatch.setattr(
         m.os, "sysconf", lambda name: 4096 if name == "SC_PAGE_SIZE" else 8 * 1024**3 // 4096
     )
