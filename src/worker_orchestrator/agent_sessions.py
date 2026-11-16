@@ -18,7 +18,7 @@ VISIBLE=frozenset({'thread/started','thread/status/changed','thread/tokenUsage/u
     'item/started','item/completed','item/agentMessage/delta',
     'item/commandExecution/outputDelta','item/fileChange/outputDelta',
     'item/mcpToolCall/progress','serverRequest/resolved',
-    'item/commandExecution/requestApproval','item/fileChange/requestApproval','item/tool/requestUserInput'})
+    'item/commandExecution/requestApproval','item/fileChange/requestApproval','item/tool/requestUserInput','mcpServer/elicitation/request'})
 
 
 class NativeSessionRuntime:
@@ -136,7 +136,17 @@ class NativeSessionRuntime:
             packet=self.pending.get(params['requestToken'])
             if not packet or packet['params'].get('threadId')!=native:raise SessionProtocolError('AGENT_REQUEST_NOT_PENDING')
             result=params['result']
-            if packet['method'].endswith('requestApproval'):
+            if packet['method']=='mcpServer/elicitation/request':
+                shape=packet['params']
+                if not isinstance(result,dict) or not {'action','content'}<=set(result) or set(result)-{'action','content','_meta'} or result['action'] not in {'accept','decline','cancel'}:raise SessionProtocolError('AGENT_APPROVAL_INVALID')
+                if result['action']=='accept':
+                    if shape.get('mode')!='form' or (shape.get('_meta') or {}).get('codex_approval_kind')!='mcp_tool_call' or (shape.get('requestedSchema') or {}).get('properties')!={} or result['content'] not in (None,{}):raise SessionProtocolError('AGENT_APPROVAL_INVALID')
+                    if '_meta' in result:
+                        meta=result['_meta'];offered=(shape.get('_meta') or {}).get('persist',[])
+                        offered=[offered] if isinstance(offered,str) else offered
+                        if not isinstance(meta,dict) or set(meta)!={'persist'} or meta['persist'] not in {'session','always'} or meta['persist'] not in offered:raise SessionProtocolError('AGENT_APPROVAL_INVALID')
+                elif result['content'] is not None or '_meta' in result:raise SessionProtocolError('AGENT_APPROVAL_INVALID')
+            elif packet['method'].endswith('requestApproval'):
                 if not isinstance(result,dict) or set(result)!={'decision'} or result['decision'] not in {'accept','decline','cancel'}:
                     raise SessionProtocolError('AGENT_APPROVAL_INVALID')
             elif packet['method']=='item/tool/requestUserInput':

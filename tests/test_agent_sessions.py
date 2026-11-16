@@ -110,5 +110,10 @@ def test_visible_events_are_durable_and_approval_tokens_are_single_use_and_scope
         store.acknowledge('backend',events[-1]['sequence']);store.acknowledge('backend',0)
         assert store.db.execute('SELECT seq FROM acks').fetchone()['seq']==events[-1]['sequence']
         assert store.events('owner','owned-session',events[-1]['sequence'])==[]
+        packet=dict(id=0,atiRequestToken='native-mcp-approval',method='mcpServer/elicitation/request',params=dict(threadId='native-thread-from-peer',mode='form',requestedSchema=dict(type='object',properties={}),_meta=dict(codex_approval_kind='mcp_tool_call',persist=['session'])))
+        await peer.events.put(packet);await asyncio.wait_for(queue.get(),1)
+        reply=dict(action='accept',content=None,_meta=dict(persist='session'))
+        approved=await runtime.execute('owner',command('request.reply','mcp-approval',params=dict(requestToken='native-mcp-approval',result=reply)))
+        assert approved['state']=='completed' and peer.replies[-1]==(0,'native-mcp-approval',reply)
         await runtime.close();store.close()
     asyncio.run(check())
