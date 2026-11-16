@@ -6,9 +6,10 @@ import re
 from pathlib import Path
 from weakref import WeakValueDictionary
 from .agent_session_store import SessionJournal,SessionProtocolError,canonical
+from .agent_tasks import AgentTasks,METHODS as TASK_METHODS
 from .codex_session import CodexSessionClient,AgentOutcomeUnknown,AgentProtocolError
 
-METHODS=frozenset({'session.create','session.read','session.resume','turn.start','turn.interrupt','request.reply','writer.takeover'})
+METHODS=frozenset({'session.create','session.read','session.resume','turn.start','turn.interrupt','request.reply','writer.takeover'})|TASK_METHODS
 TOKEN=re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$')
 # Do not retain model reasoning, including reasoning items wrapped by otherwise
 # visible item notifications. Native tools run without the batch adapter flags.
@@ -25,7 +26,7 @@ class NativeSessionRuntime:
         self.journal,self.workspace=journal,Path(workspace).resolve()
         self.start_client=start_client
         self.provider=provider
-        self.client=None;self.reader=None
+        self.client=None;self.reader=None;self.tasks=None
         self.resumed=set();self.locks=WeakValueDictionary();self.listeners=set();self.pending={}
 
     async def start(self):
@@ -33,8 +34,10 @@ class NativeSessionRuntime:
         self.workspace.mkdir(parents=True,exist_ok=True,mode=0o700)
         self.client=await (self.start_client() if self.start_client else CodexSessionClient.start(cwd=str(self.workspace),experimental=True))
         self.reader=asyncio.create_task(self._events())
+        self.tasks=AgentTasks(self);await self.tasks.start()
 
     async def close(self):
+        if self.tasks:await self.tasks.close()
         if self.reader:
             self.reader.cancel()
             with suppress(asyncio.CancelledError):await self.reader
@@ -44,7 +47,7 @@ class NativeSessionRuntime:
         return dict(protocol='ati.agent-session/2',provider=self.provider,conversation=True,
             persistentSessions=True,toolExecution=True,approvalBridge=True,userInput=True,
             newNative=True,resumeNative=True,attachExisting=False,
-            durableScheduler=False,taskManagement=False,attachments=False,
+            durableScheduler=self.tasks is not None,taskManagement=self.tasks is not None,attachments=False,
             nativeMcp=True,workspace=str(self.workspace),online=bool(self.client and not self.client.closed))
 
     async def execute(self,owner,command):
@@ -93,6 +96,9 @@ class NativeSessionRuntime:
             self.journal.fence(owner,identity,epoch,params['nextEpoch'])
             return dict(writerEpoch=params['nextEpoch'])
         if native is None:raise SessionProtocolError('AGENT_NATIVE_MAPPING_UNKNOWN')
+        if method in TASK_METHODS:
+            if self.tasks is None:raise SessionProtocolError('AGENT_METHOD_NOT_EXPOSED')
+            return self.tasks.command(owner,identity,method,params)
         if native not in self.resumed:
             resumed=await self.client.call('thread/resume',{'threadId':native})
             if isinstance(resumed.get('model'),str):
@@ -109,6 +115,7 @@ class NativeSessionRuntime:
                 turns=[dict(id=turn.get('id'),status=turn.get('status'),error=turn.get('error')) for turn in thread.get('turns',[])],
                 pendingRequests=[packet for packet in self.pending.values() if (packet.get('params') or {}).get('threadId')==native])
         if method=='turn.start':
+            if session['active_turn']:raise SessionProtocolError('AGENT_TURN_BUSY')
             if set(params)-{'text','mode'} or params.get('mode','default') not in {'default','plan'} or 'text' not in params or not isinstance(params['text'],str) or not params['text'].strip() or len(params['text'])>32000:
                 raise SessionProtocolError('AGENT_COMMAND_INVALID')
             request={'threadId':native,'input':[{'type':'text','text':params['text']}]}
@@ -158,6 +165,7 @@ class NativeSessionRuntime:
                     self.journal.db.execute('UPDATE sessions SET active_turn=NULL WHERE native_id=? AND active_turn=?',(native,(params.get('turn') or {}).get('id')))
                 if 'atiRequestToken' in packet:self.pending[packet['atiRequestToken']]=packet
                 sequence=self.journal.event(native,packet)
+                if method=='turn/completed' and self.tasks:self.tasks.completed(native,(params.get('turn') or {}).get('id'),(params.get('turn') or {}).get('status','unknown'))
                 if sequence:
                     for queue in tuple(self.listeners):
                         if queue.empty():queue.put_nowait(sequence)

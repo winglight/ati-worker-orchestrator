@@ -59,7 +59,7 @@ def test_native_mapping_restart_command_dedup_writer_fencing_and_owner_isolation
         assert resumed['result']['nativeSessionId']==created['result']['nativeSessionId']
         assert [item[0] for item in peer.calls]==['thread/resume','thread/read']
         assert 'items' not in resumed['result']['turns'][0]
-        assert runtime.capabilities()['durableScheduler'] is False
+        assert runtime.capabilities()['durableScheduler'] is True
         assert runtime.capabilities()['attachExisting'] is False
         await runtime.close();store.close()
     asyncio.run(check())
