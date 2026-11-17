@@ -14,6 +14,7 @@ import re
 from .agent_session_store import SessionProtocolError,canonical
 
 OWNER=re.compile(r'^[0-9a-f]{64}$')
+HEARTBEAT_SECONDS=10
 
 
 def decode(value):
@@ -68,6 +69,13 @@ class SessionChannel:
         if type(cursor) is not int or cursor<0:raise SessionProtocolError('AGENT_CURSOR_INVALID')
         queue=asyncio.Queue(maxsize=1);self.runtime.listeners.add(queue)
         inferences=set()
+        logging.getLogger(__name__).info('Agent channel subscribed')
+        async def heartbeat():
+            # Liveness is independent of journal notifications and filtering.
+            # A busy queue for another owner must not reset this clock.
+            while time.time()<deadline or inferences:
+                await asyncio.sleep(HEARTBEAT_SECONDS)
+                await write({'type':'heartbeat'})
         async def outbox():
             nonlocal cursor
             while time.time()<deadline or inferences:
@@ -79,7 +87,7 @@ class SessionChannel:
                 # Durable outbox recovery, not browser or business-state polling.
                 try:
                     async with asyncio.timeout(min(10,max(.01,deadline-time.time())) if time.time()<deadline else 10):await queue.get()
-                except asyncio.TimeoutError:await write({'type':'heartbeat'})
+                except asyncio.TimeoutError:pass
         async def command(packet):
             identity=packet.get('id')
             try:
@@ -110,9 +118,28 @@ class SessionChannel:
             except Exception:result={'error':'LOCAL_AGENT_REQUEST_FAILED'}
             with suppress(ConnectionError,OSError):await write(dict(type='inference.result',id=identity,result=result))
         delivery=asyncio.create_task(outbox())
+        pulse=asyncio.create_task(heartbeat())
+        async def read_packet():
+            incoming=asyncio.create_task(receive())
+            try:
+                done,_=await asyncio.wait({incoming,delivery,pulse},return_when=asyncio.FIRST_COMPLETED)
+                for background in (delivery,pulse):
+                    if background in done:
+                        try:background.result()
+                        except Exception as error:
+                            logging.getLogger(__name__).warning('Agent channel background failed task=%s exception=%s',
+                                'outbox' if background is delivery else 'heartbeat',type(error).__name__)
+                            raise SessionProtocolError('AGENT_CHANNEL_DELIVERY_FAILED') from None
+                        if time.time()<deadline:raise SessionProtocolError('AGENT_CHANNEL_DELIVERY_STOPPED')
+                        return None
+                return incoming.result()
+            finally:
+                incoming.cancel()
+                await asyncio.gather(incoming,return_exceptions=True)
         try:
             while time.time()<deadline:
-                async with asyncio.timeout(max(.01,deadline-time.time())):packet=await receive()
+                async with asyncio.timeout(max(.01,deadline-time.time())):packet=await read_packet()
+                if packet is None and time.time()>=deadline:break
                 if not isinstance(packet,dict):raise SessionProtocolError('AGENT_FRAME_INVALID')
                 if packet.get('type')=='command':
                     if len(self.inflight)>=64:raise SessionProtocolError('AGENT_BACKPRESSURE')
@@ -134,8 +161,8 @@ class SessionChannel:
                 # heartbeats; admit no further work under the expiring proof.
                 with suppress(ConnectionError,OSError):await write({'type':'draining'})
                 await asyncio.gather(*tuple(inferences),return_exceptions=True)
-            delivery.cancel()
-            with suppress(asyncio.CancelledError):await delivery
+            delivery.cancel();pulse.cancel()
+            await asyncio.gather(delivery,pulse,return_exceptions=True)
             self.runtime.listeners.discard(queue)
             # Commands keep running and store their receipt even if the socket
             # disappears. Never cancel a native tool because a browser closed.

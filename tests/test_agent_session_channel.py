@@ -27,6 +27,63 @@ def grants():
     return binding,grant,{'fixture':public},certificate
 
 
+def test_heartbeat_survives_unrelated_journal_wakeups(tmp_path,monkeypatch):
+    from worker_orchestrator import agent_session_channel as module
+    monkeypatch.setattr(module,'HEARTBEAT_SECONDS',.02)
+    async def check():
+        binding,grant,keys,certificate=grants()
+        native=Native();journal=SessionJournal(tmp_path/'heartbeat.db')
+        async def start():return native
+        runtime=NativeSessionRuntime(journal,tmp_path/'workspace',start_client=start)
+        await runtime.start()
+        channel=SessionChannel(runtime,certificate,lambda:keys)
+        inbox,outbox=asyncio.Queue(),asyncio.Queue()
+        await inbox.put(dict(type='hello',binding=binding,productGrant=grant,provider='codex',challenge='c'*48))
+        task=asyncio.create_task(channel.serve(inbox.get,outbox.put))
+        try:
+            await asyncio.wait_for(outbox.get(),1)
+            await inbox.put(dict(type='subscribe',after=0))
+            async def noisy():
+                while True:
+                    for queue in tuple(runtime.listeners):
+                        if queue.empty():queue.put_nowait(True)
+                    await asyncio.sleep(.002)
+            noise=asyncio.create_task(noisy())
+            try:
+                for _ in range(3):
+                    assert await asyncio.wait_for(outbox.get(),.2)=={'type':'heartbeat'}
+            finally:
+                noise.cancel();await asyncio.gather(noise,return_exceptions=True)
+        finally:
+            task.cancel();await asyncio.gather(task,return_exceptions=True)
+            await runtime.close();journal.close()
+    asyncio.run(check())
+
+
+def test_failed_outbox_closes_channel_without_waiting_for_inbound_traffic(tmp_path,caplog):
+    async def check():
+        binding,grant,keys,certificate=grants()
+        native=Native();journal=SessionJournal(tmp_path/'failed-outbox.db')
+        async def start():return native
+        runtime=NativeSessionRuntime(journal,tmp_path/'workspace',start_client=start)
+        await runtime.start()
+        channel=SessionChannel(runtime,certificate,lambda:keys)
+        inbox,outbox=asyncio.Queue(),asyncio.Queue()
+        await inbox.put(dict(type='hello',binding=binding,productGrant=grant,provider='codex',challenge='c'*48))
+        task=asyncio.create_task(channel.serve(inbox.get,outbox.put))
+        try:
+            await asyncio.wait_for(outbox.get(),1)
+            journal.db.execute('DROP TABLE events')
+            await inbox.put(dict(type='subscribe',after=0))
+            with pytest.raises(SessionProtocolError,match='AGENT_CHANNEL_DELIVERY_FAILED'):
+                await asyncio.wait_for(task,1)
+            assert 'task=outbox exception=OperationalError' in caplog.text
+        finally:
+            task.cancel();await asyncio.gather(task,return_exceptions=True)
+            await runtime.close();journal.close()
+    asyncio.run(check())
+
+
 def test_signed_reverse_channel_serves_bounded_inference_without_native_conversation_commands(tmp_path,monkeypatch):
     from types import SimpleNamespace
     from worker_orchestrator import agent_session_channel as module
