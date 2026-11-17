@@ -9,8 +9,6 @@ import base64
 import hashlib
 import json
 import logging
-import os
-import ipaddress
 import time
 import re
 from .agent_session_store import SessionProtocolError,canonical
@@ -64,14 +62,14 @@ class SessionChannel:
                 try:
                     async with asyncio.timeout(15):await send(value)
                 except Exception:raise ConnectionError('AGENT_CHANNEL_CLOSED') from None
-        await write(dict(type='hello',certificate=proof,capabilities=dict(self.runtime.capabilities(),passiveInference=self.inference is not None)))
+        await write(dict(type='hello',certificate=proof,capabilities=dict(self.runtime.capabilities(),passiveInference=self.inference is not None,passiveInferenceHttp=self.inference is not None)))
         async with asyncio.timeout(15):subscription=await receive()
         if not isinstance(subscription,dict) or subscription.get('type')!='subscribe':raise SessionProtocolError('AGENT_SUBSCRIPTION_REQUIRED')
         cursor=subscription.get('after',0)
         if type(cursor) is not int or cursor<0:raise SessionProtocolError('AGENT_CURSOR_INVALID')
         queue=asyncio.Queue(maxsize=1);self.runtime.listeners.add(queue)
         inferences=set()
-        logging.getLogger(__name__).warning('Agent channel subscribed')
+        logging.getLogger(__name__).info('Agent channel subscribed')
         async def heartbeat():
             # Liveness is independent of journal notifications and filtering.
             # A busy queue for another owner must not reset this clock.
@@ -80,7 +78,7 @@ class SessionChannel:
                 await asyncio.sleep(HEARTBEAT_SECONDS)
                 await write({'type':'heartbeat'})
                 if first:
-                    logging.getLogger(__name__).warning('Agent channel first heartbeat sent')
+                    logging.getLogger(__name__).info('Agent channel first heartbeat sent')
                     first=False
         async def outbox():
             nonlocal cursor
@@ -196,21 +194,10 @@ async def reverse_channel(channel,url):
     peer=urlsplit(url)
     if (peer.scheme!='wss' or not peer.hostname or peer.username or peer.password or peer.query or peer.fragment):
         raise SessionProtocolError('AGENT_REVERSE_REQUIRES_TLS')
-    origin=os.environ.get('ATI_AGENT_REVERSE_ORIGIN_IP','').strip()
-    route={}
-    if origin:
-        try:address=ipaddress.ip_address(origin)
-        except ValueError:raise SessionProtocolError('AGENT_REVERSE_ORIGIN_IP_INVALID') from None
-        if address.is_unspecified or address.is_multicast:raise SessionProtocolError('AGENT_REVERSE_ORIGIN_IP_INVALID')
-        # Change TCP routing only. WSS still verifies the original hostname;
-        # HTTP Host, device proof and product-grant checks remain unchanged.
-        route=dict(host=str(address),port=peer.port or 443,server_hostname=peer.hostname,proxy=None)
     failures=0
     while True:
         try:
-            # This control channel crosses reverse proxies. Keep each frame
-            # independent of permessage-deflate's connection compression state.
-            async with websockets.connect(url,compression=None,max_size=512000,open_timeout=15,ping_interval=20,ping_timeout=20,**route) as socket:
+            async with websockets.connect(url,max_size=512000,open_timeout=15,ping_interval=20,ping_timeout=20) as socket:
                 async def receive():return json.loads(await socket.recv())
                 async def send(value):await socket.send(canonical(value))
                 async with asyncio.timeout(15):challenge=await receive()
