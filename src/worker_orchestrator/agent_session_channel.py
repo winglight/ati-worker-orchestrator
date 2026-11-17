@@ -69,13 +69,17 @@ class SessionChannel:
         if type(cursor) is not int or cursor<0:raise SessionProtocolError('AGENT_CURSOR_INVALID')
         queue=asyncio.Queue(maxsize=1);self.runtime.listeners.add(queue)
         inferences=set()
-        logging.getLogger(__name__).info('Agent channel subscribed')
+        logging.getLogger(__name__).warning('Agent channel subscribed')
         async def heartbeat():
             # Liveness is independent of journal notifications and filtering.
             # A busy queue for another owner must not reset this clock.
+            first=True
             while time.time()<deadline or inferences:
                 await asyncio.sleep(HEARTBEAT_SECONDS)
                 await write({'type':'heartbeat'})
+                if first:
+                    logging.getLogger(__name__).warning('Agent channel first heartbeat sent')
+                    first=False
         async def outbox():
             nonlocal cursor
             while time.time()<deadline or inferences:
