@@ -9,6 +9,8 @@ import base64
 import hashlib
 import json
 import logging
+import os
+import ipaddress
 import time
 import re
 from .agent_session_store import SessionProtocolError,canonical
@@ -194,12 +196,21 @@ async def reverse_channel(channel,url):
     peer=urlsplit(url)
     if (peer.scheme!='wss' or not peer.hostname or peer.username or peer.password or peer.query or peer.fragment):
         raise SessionProtocolError('AGENT_REVERSE_REQUIRES_TLS')
+    origin=os.environ.get('ATI_AGENT_REVERSE_ORIGIN_IP','').strip()
+    route={}
+    if origin:
+        try:address=ipaddress.ip_address(origin)
+        except ValueError:raise SessionProtocolError('AGENT_REVERSE_ORIGIN_IP_INVALID') from None
+        if address.is_unspecified or address.is_multicast:raise SessionProtocolError('AGENT_REVERSE_ORIGIN_IP_INVALID')
+        # Change TCP routing only. WSS still verifies the original hostname;
+        # HTTP Host, device proof and product-grant checks remain unchanged.
+        route=dict(host=str(address),port=peer.port or 443,server_hostname=peer.hostname,proxy=None)
     failures=0
     while True:
         try:
             # This control channel crosses reverse proxies. Keep each frame
             # independent of permessage-deflate's connection compression state.
-            async with websockets.connect(url,compression=None,max_size=512000,open_timeout=15,ping_interval=20,ping_timeout=20) as socket:
+            async with websockets.connect(url,compression=None,max_size=512000,open_timeout=15,ping_interval=20,ping_timeout=20,**route) as socket:
                 async def receive():return json.loads(await socket.recv())
                 async def send(value):await socket.send(canonical(value))
                 async with asyncio.timeout(15):challenge=await receive()
