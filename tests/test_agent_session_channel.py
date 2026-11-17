@@ -197,7 +197,11 @@ def test_reverse_reconnects_after_backend_or_cloud_restart(monkeypatch,failure):
             return {'fixture':'fresh-proof'}
         async def serve(receive,send):raise asyncio.CancelledError()
         async def reconnect(delay):delays.append(delay)
-        monkeypatch.setattr(websockets,'connect',lambda *args,**kwargs:Connection())
+        def connect(*args,**kwargs):
+            assert kwargs['compression'] is None
+            assert kwargs['ping_interval']==20 and kwargs['ping_timeout']==20
+            return Connection()
+        monkeypatch.setattr(websockets,'connect',connect)
         monkeypatch.setattr(module.asyncio,'sleep',reconnect)
         channel=SimpleNamespace(certificate=certificate,runtime=SimpleNamespace(provider='codex'),serve=serve)
         with pytest.raises(asyncio.CancelledError):await module.reverse_channel(channel,'wss://target.example/api/agent/connect')

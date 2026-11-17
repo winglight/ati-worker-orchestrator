@@ -197,7 +197,9 @@ async def reverse_channel(channel,url):
     failures=0
     while True:
         try:
-            async with websockets.connect(url,max_size=512000,open_timeout=15,ping_interval=20,ping_timeout=20) as socket:
+            # This control channel crosses reverse proxies. Keep each frame
+            # independent of permessage-deflate's connection compression state.
+            async with websockets.connect(url,compression=None,max_size=512000,open_timeout=15,ping_interval=20,ping_timeout=20) as socket:
                 async def receive():return json.loads(await socket.recv())
                 async def send(value):await socket.send(canonical(value))
                 async with asyncio.timeout(15):challenge=await receive()
