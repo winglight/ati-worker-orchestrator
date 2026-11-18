@@ -6,10 +6,73 @@ No model account, API key, or subscription credential is handled by ATI.
 """
 import json
 import base64
+import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+
+
+PASSIVE_FLAGS = (
+    '--ignore-user-config', '--ignore-rules', '--json', '-c', 'web_search="disabled"',
+    '-c', 'mcp_servers={}',
+    *(argument for feature in (
+        'shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'browser_use',
+        'browser_use_external', 'browser_use_full_cdp_access', 'computer_use',
+        'in_app_browser', 'image_generation', 'view_image', 'multi_agent', 'multi_agent_v2',
+    ) for argument in ('--disable', feature)),
+)
+
+
+def passive_failure(events):
+    error = warning = ''
+    for line in events.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get('type') == 'turn.failed' and isinstance(event.get('error'), dict):
+            error = str(event['error'].get('message', ''))
+        elif event.get('type') == 'error':
+            warning = str(event.get('message', ''))
+        elif event.get('type') == 'turn.completed':
+            error = warning = ''
+    message = (error or warning).lower()
+    if re.search(r'\b(?:401 unauthorized|403 forbidden|authentication failed|not logged in|token refresh failed)\b', message):
+        return 'LOCAL_AGENT_AUTH_FAILED'
+    if re.search(r'\b(?:429 too many requests|rate limit exceeded|usage limit|insufficient quota)\b', message):
+        return 'LOCAL_AGENT_RATE_LIMITED'
+    if re.search(r'\b(?:stream disconnected before completion|connection reset by peer|error sending request|'
+                 r'connection timed out|request timed out|502 bad gateway|503 service unavailable|504 gateway timeout)\b', message):
+        return 'LOCAL_AGENT_NETWORK_FAILED'
+    return 'LOCAL_AGENT_EXIT_FAILED'
+
+
+def run_passive(command, prompt, directory, output, budget):
+    deadline = time.monotonic() + budget
+    for attempt in range(1, 3):
+        try:
+            with tempfile.TemporaryFile(dir=directory) as events:
+                completed = subprocess.run(command, input=prompt, text=True, cwd=directory,
+                                           stdout=events, stderr=subprocess.DEVNULL, check=False,
+                                           timeout=max(0.01, deadline - time.monotonic()))
+                if not completed.returncode:
+                    if not output.is_file() or not output.stat().st_size:
+                        return 'LOCAL_AGENT_EMPTY_RESPONSE'
+                    return None
+                events.seek(max(0, events.tell() - 128_000))
+                code = passive_failure(events.read())
+        except subprocess.TimeoutExpired:
+            code = 'LOCAL_AGENT_TIMEOUT'
+        except FileNotFoundError:
+            return 'LOCAL_AGENT_NOT_INSTALLED'
+        if (code != 'LOCAL_AGENT_NETWORK_FAILED' or attempt == 2 or output.exists()
+                or deadline - time.monotonic() < 40):
+            return code
+    return 'LOCAL_AGENT_EXIT_FAILED'
 
 
 def attach_images(value, directory, arguments, *, depth=0):
@@ -46,6 +109,7 @@ def attach_images(value, directory, arguments, *, depth=0):
 
 def main():
     packet = json.load(sys.stdin)
+    passive = sys.argv[1:] == ['--passive-inference']
     with tempfile.TemporaryDirectory(prefix='ati-agent-') as work:
         output = Path(work) / 'answer.txt'
         images = []
@@ -53,13 +117,21 @@ def main():
         prompt = (packet['prompt'] + '\n\nFrozen operation inputs:\n' +
                   json.dumps(variables, ensure_ascii=False) +
                   '\n\nReturn the final answer required by the operation. Do not change files or perform trading actions.')
-        completed = subprocess.run(['codex', 'exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only',
-                                   '--output-last-message', str(output), *images, '-'],
+        command = ['codex', 'exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only',
+                   '--output-last-message', str(output), *images]
+        if passive:
+            code = run_passive([*command, *PASSIVE_FLAGS, '-'], prompt, work, output,
+                               packet['budget'])
+            if code:
+                json.dump({'error': code}, sys.stdout)
+                return
+        else:
+            completed = subprocess.run([*command, '-'],
                                   input=prompt, text=True, cwd=work, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.PIPE, check=False)
-        if completed.returncode:
-            print('Codex adapter failed; check Codex login and local diagnostics.', file=sys.stderr)
-            raise SystemExit(completed.returncode)
+            if completed.returncode:
+                print('Codex adapter failed; check Codex login and local diagnostics.', file=sys.stderr)
+                raise SystemExit(completed.returncode)
         text = output.read_text().strip()
         try:
             structured = json.loads(text)
