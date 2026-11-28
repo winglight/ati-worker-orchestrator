@@ -1,5 +1,7 @@
 **
 !pyproject.toml
+!LICENSE
+!LICENSE.zh-CN.md
 !README.md
 !README.zh-CN.md
 !src/
