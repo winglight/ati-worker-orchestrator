@@ -10,6 +10,8 @@ from uuid import uuid4
 from .contracts import (
     ImageTemplateWrite,
     Location,
+    OPTION_ARCHIVE_CAPABILITY,
+    OPTION_ARCHIVE_TASK,
     Task,
     TaskCompletion,
     TaskLogAppend,
@@ -33,6 +35,28 @@ class OrchestratorNotFound(RuntimeError):
 
 class OrchestratorConflict(RuntimeError):
     pass
+
+
+def option_archive_completion(spec: TaskSpec, payload: TaskCompletion) -> TaskCompletion:
+    if not payload.succeeded:
+        return TaskCompletion(leaseId=payload.lease_id, succeeded=False, error={'code': 'LOCAL_OPTION_STUDY_FAILED'})
+    artifact, metrics = (payload.output_artifacts or [{}])[0], payload.metrics
+    expected = spec.input_artifacts[0]['contentHash']
+    counts = ('planned_days', 'incomplete_days', 'closed_cycles', 'winning_cycles')
+    amounts = ('avg_daily_net_cash', 'avg_daily_all_cost_cash', 'target_daily_net_cash')
+    outcomes = metrics.get('outcome_counts')
+    if (len(payload.output_artifacts) != 1 or set(artifact) != {'artifactType', 'storageUri', 'contentHash'}
+            or artifact['artifactType'] != 'OPTION_STUDY_RECEIPT' or artifact['storageUri'] != f'local-study-result:{expected}'
+            or not re.fullmatch(r'[a-f0-9]{64}', str(artifact['contentHash']))
+            or set(metrics) != set(counts + amounts + ('outcome_counts', 'study_id', 'research_only'))
+            or metrics['study_id'] != expected or metrics['research_only'] is not True
+            or any(type(metrics[name]) is not int or metrics[name] < 0 for name in counts)
+            or any(metrics[name] is not None and (not isinstance(metrics[name], str)
+                   or not re.fullmatch(r'-?[0-9]{1,32}(\.[0-9]{1,12})?', metrics[name])) for name in amounts)
+            or not isinstance(outcomes, dict) or any(key not in {'BLOCKED', 'NO_CANDIDATE', 'NO_SIMULATED_FILL', 'EXIT_UNRESOLVED', 'CLOSED'}
+                   or type(value) is not int or value < 0 for key, value in outcomes.items())):
+        raise OrchestratorConflict('local_option_study_receipt_invalid')
+    return payload.model_copy(update={'actual_credits': '0.000000'})
 
 
 _DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -629,6 +653,7 @@ class OrchestratorService:
         from .remote_workers import may_execute
         return (
             may_execute(self, worker.worker_id, task.spec.execution_scope) and
+            (OPTION_ARCHIVE_CAPABILITY not in worker.capabilities or task.spec.task_type == OPTION_ARCHIVE_TASK) and
             worker.state is WorkerState.ACTIVE
             and worker.running_tasks < worker.max_parallel_tasks
             and task.spec.image_template_id in worker.image_template_ids
@@ -784,6 +809,8 @@ class OrchestratorService:
             or task.lease_expires_at <= now
         ):
             raise OrchestratorConflict("invalid_or_expired_lease")
+        if task.spec.task_type == OPTION_ARCHIVE_TASK:
+            payload = option_archive_completion(task.spec, payload)
         state = TaskState.SUCCEEDED if payload.succeeded else TaskState.FAILED
         task = task.model_copy(
             update={
@@ -838,6 +865,8 @@ class OrchestratorService:
 
     async def append_task_logs(self, task_id: str, payload: TaskLogAppend) -> int:
         task = self.get_task(task_id)
+        if task.spec.task_type == OPTION_ARCHIVE_TASK:
+            raise OrchestratorConflict('local_option_study_logs_not_exported')
         now = self._now()
         if (
             task.lease_id != payload.lease_id

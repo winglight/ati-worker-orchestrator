@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
+import re
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+OPTION_ARCHIVE_CAPABILITY = 'options.qqq.archive'
+OPTION_ARCHIVE_TASK = 'options.qqq_intraday_study.v1'
 
 
 class Contract(BaseModel):
@@ -54,6 +58,26 @@ class TaskSpec(Contract):
     environment_refs: list[str] = Field(default_factory=list, alias="environmentRefs")
     priority: int = Field(default=100, ge=0, le=1000)
     max_attempts: int = Field(default=1, alias="maxAttempts", ge=1, le=20)
+
+    @model_validator(mode='after')
+    def protect_local_option_archives(self):
+        if self.task_type != OPTION_ARCHIVE_TASK:
+            if OPTION_ARCHIVE_CAPABILITY in self.required_capabilities:
+                raise ValueError('The local option archive accepts only the registered study task type')
+            return self
+        if (self.upstream_service != 'strategy-studio' or self.allowed_locations != [Location.LOCAL]
+                or not self.allowed_worker_ids or self.required_capabilities != {OPTION_ARCHIVE_CAPABILITY}
+                or self.command != ['python3', '-m', 'ati_options.historical_ev.worker_job']
+                or self.environment_refs or self.output_contract != {'artifactType': 'OPTION_STUDY_RECEIPT'}
+                or len(self.input_artifacts) != 1):
+            raise ValueError('QQQ option jobs run on allowlisted local archive workers with a receipt-only output')
+        artifact = self.input_artifacts[0]
+        identity = artifact.get('contentHash')
+        if (not isinstance(identity, str) or not re.fullmatch(r'[a-f0-9]{64}', identity)
+                or artifact != {'artifactType': 'OPTION_STUDY_MANIFEST', 'contentHash': identity,
+                                'storageUri': f'local-study:{identity}'}):
+            raise ValueError('QQQ option job input must name one retained local manifest')
+        return self
 
 
 class Task(Contract):

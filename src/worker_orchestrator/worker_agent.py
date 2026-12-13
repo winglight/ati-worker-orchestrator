@@ -17,6 +17,8 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+
+from .contracts import OPTION_ARCHIVE_CAPABILITY, OPTION_ARCHIVE_TASK, TaskSpec
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -94,7 +96,9 @@ class WorkerAgent:
     @staticmethod
     def _execution_environment(task: dict[str, Any], task_directory: Path) -> dict[str, str]:
         spec = dict(task["spec"])
-        environment = dict(os.environ)
+        environment = ({key: os.environ[key] for key in ('PATH', 'PYTHONPATH', 'LANG', 'TZ', 'WORKER_LOCATION',
+                        'ATI_OPTIONS_RESEARCH_ROOT') if key in os.environ}
+                       if spec['taskType'] == OPTION_ARCHIVE_TASK else dict(os.environ))
         environment.update(
             {
                 "ATI_TASK_ID": str(task["taskId"]),
@@ -428,6 +432,12 @@ class WorkerAgent:
     async def execute(self, client: httpx.AsyncClient, task: dict[str, Any]) -> None:
         task_id = str(task["taskId"])
         lease_id = str(task["leaseId"])
+        archive = task['spec'].get('taskType') == OPTION_ARCHIVE_TASK
+        if OPTION_ARCHIVE_CAPABILITY in self.capabilities or archive:
+            spec = TaskSpec.model_validate(task['spec'])
+            if (not archive or OPTION_ARCHIVE_CAPABILITY not in self.capabilities
+                    or self.location != 'LOCAL' or self.worker_id not in spec.allowed_worker_ids):
+                raise RuntimeError('local_option_archive_task_not_authorized')
         command = self._resolved_command(task["spec"]["command"])
         task_directory = self._task_directory(task_id)
         execution_environment = self._execution_environment(task, task_directory)
@@ -453,9 +463,8 @@ class WorkerAgent:
             assert process.stdout is not None
             assert process.stderr is not None
             stdout_read = asyncio.create_task(process.stdout.read())
-            stderr_forward = asyncio.create_task(
-                self._forward_stderr(client, task_id, lease_id, process.stderr)
-            )
+            stderr_forward = asyncio.create_task(process.stderr.read() if archive else
+                self._forward_stderr(client, task_id, lease_id, process.stderr))
             if task_id in self._cancel_requested or cancel_event.is_set():
                 process.terminate()
                 await process.wait()
@@ -486,6 +495,8 @@ class WorkerAgent:
             await process_wait
             stdout = await stdout_read
             stderr_tail = await stderr_forward
+            if archive:
+                stderr_tail = ''
             if cancel_event.is_set():
                 return
             succeeded = process.returncode == 0
