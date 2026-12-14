@@ -32,6 +32,17 @@ def test_only_the_same_studys_summary_leaves_the_archive_worker():
         study_id=STUDY, research_only=True, planned_days=21, incomplete_days=1, closed_cycles=10, winning_cycles=4,
         avg_daily_net_cash=None, avg_daily_all_cost_cash=None, target_daily_net_cash='200', outcome_counts={'CLOSED': 10}))
     assert option_archive_completion(spec, TaskCompletion.model_validate(payload)).metrics['closed_cycles'] == 10
+    replayed = copy.deepcopy(payload)
+    replayed['metrics'].update(confirmation_status='REPLAYED', exit_timing_basis='MINUTE_INTERVAL_ONLY',
+                               outcome_counts={'CLOSED': 10, 'ENTRY_QUOTES_UNOBSERVED': 1})
+    assert option_archive_completion(spec, TaskCompletion.model_validate(replayed)).metrics == replayed['metrics']
+    skipped = copy.deepcopy(payload)
+    skipped['metrics'].update(confirmation_status='NOT_RUN_DEVELOPMENT_INSUFFICIENT', exit_timing_basis=None,
+                              planned_days=0, incomplete_days=0, closed_cycles=0, winning_cycles=0, outcome_counts={})
+    assert option_archive_completion(spec, TaskCompletion.model_validate(skipped)).metrics == skipped['metrics']
+    skipped['metrics']['planned_days'] = 1
+    with pytest.raises(OrchestratorConflict, match='local_option_study_receipt_invalid'):
+        option_archive_completion(spec, TaskCompletion.model_validate(skipped))
     extra = copy.deepcopy(payload)
     extra['metrics']['raw_quote_rows'] = [{'bid': '1.22'}]
     with pytest.raises(OrchestratorConflict, match='local_option_study_receipt_invalid'):

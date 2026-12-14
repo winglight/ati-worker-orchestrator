@@ -44,16 +44,27 @@ def option_archive_completion(spec: TaskSpec, payload: TaskCompletion) -> TaskCo
     expected = spec.input_artifacts[0]['contentHash']
     counts = ('planned_days', 'incomplete_days', 'closed_cycles', 'winning_cycles')
     amounts = ('avg_daily_net_cash', 'avg_daily_all_cost_cash', 'target_daily_net_cash')
+    required = set(counts + amounts + ('outcome_counts', 'study_id', 'research_only'))
+    optional = {'confirmation_status', 'exit_timing_basis'}
     outcomes = metrics.get('outcome_counts')
+    timing = metrics.get('exit_timing_basis')
+    confirmation = metrics.get('confirmation_status')
     if (len(payload.output_artifacts) != 1 or set(artifact) != {'artifactType', 'storageUri', 'contentHash'}
             or artifact['artifactType'] != 'OPTION_STUDY_RECEIPT' or artifact['storageUri'] != f'local-study-result:{expected}'
             or not re.fullmatch(r'[a-f0-9]{64}', str(artifact['contentHash']))
-            or set(metrics) != set(counts + amounts + ('outcome_counts', 'study_id', 'research_only'))
+            or not required <= set(metrics) <= required | optional
             or metrics['study_id'] != expected or metrics['research_only'] is not True
             or any(type(metrics[name]) is not int or metrics[name] < 0 for name in counts)
             or any(metrics[name] is not None and (not isinstance(metrics[name], str)
                    or not re.fullmatch(r'-?[0-9]{1,32}(\.[0-9]{1,12})?', metrics[name])) for name in amounts)
-            or not isinstance(outcomes, dict) or any(key not in {'BLOCKED', 'NO_CANDIDATE', 'NO_SIMULATED_FILL', 'EXIT_UNRESOLVED', 'CLOSED'}
+            or timing not in (None, 'SIMULATED_EVENT_CLOCK', 'MINUTE_INTERVAL_ONLY')
+            or confirmation not in (None, 'REPLAYED', 'NOT_RUN_DEVELOPMENT_INSUFFICIENT')
+            or confirmation == 'REPLAYED' and timing is None
+            or confirmation == 'NOT_RUN_DEVELOPMENT_INSUFFICIENT' and (
+                timing is not None or any(metrics[name] for name in counts) or outcomes
+                or any(metrics[name] is not None for name in amounts[:2]))
+            or not isinstance(outcomes, dict) or any(key not in {'BLOCKED', 'NO_CANDIDATE', 'NO_SIMULATED_FILL',
+                   'ENTRY_QUOTES_UNOBSERVED', 'EXIT_UNRESOLVED', 'CLOSED'}
                    or type(value) is not int or value < 0 for key, value in outcomes.items())):
         raise OrchestratorConflict('local_option_study_receipt_invalid')
     return payload.model_copy(update={'actual_credits': '0.000000'})
