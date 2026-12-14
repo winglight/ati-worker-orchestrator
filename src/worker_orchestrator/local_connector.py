@@ -173,6 +173,16 @@ class Connector:
         response.raise_for_status()
         return response.json()
 
+    def capabilities(self):
+        return {
+            "AGENT": ["AI"],
+            "TRADING": ["TRADING"],
+            "RESEARCH": ["BACKTEST", "SIMULATION", "MONTE_CARLO", "RESEARCH_COMPUTE"],
+        }[self.component]
+
+    async def heartbeat(self, components):
+        return await self.post("heartbeat", {"components": components})
+
     async def connect(self, *, open_browser=True):
         if self.identity.get("credential"):
             return self.identity
@@ -346,7 +356,7 @@ class Connector:
                 continue
             # A failed presence heartbeat cannot revoke a successful task renew.
             try:
-                await self.post("heartbeat", {"components": components})
+                await self.heartbeat(components)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in {401, 403}:
                     execution.cancel()
@@ -528,14 +538,9 @@ class Connector:
         await self.connect(open_browser=False)
         if self.component == "AGENT" and not self.agent_command:
             raise ValueError("USER_AGENT_ADAPTER_REQUIRED")
-        capabilities = {
-            "AGENT": ["AI"],
-            "TRADING": ["TRADING"],
-            "RESEARCH": ["BACKTEST", "SIMULATION", "MONTE_CARLO", "RESEARCH_COMPUTE"],
-        }[self.component]
         components = {
             self.component: {
-                "capabilities": capabilities,
+                "capabilities": self.capabilities(),
                 "version": VERSION,
                 "maxParallel": self.max_parallel,
                 "adapter": "stdio-json-v1" if self.component == "AGENT" else "native",
@@ -550,7 +555,7 @@ class Connector:
                             del self.active[task_id]
                             slots.pop(task_id)
                             await future
-                    heartbeat = await self.post("heartbeat", {"components": components})
+                    heartbeat = await self.heartbeat(components)
                     granted = (
                         heartbeat.get("concurrency", {})
                         .get(self.component, {})
